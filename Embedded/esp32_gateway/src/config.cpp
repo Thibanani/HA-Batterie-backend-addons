@@ -12,6 +12,9 @@
 #ifndef SECRET_SIM_PIN               // secrets.h anterieur a la version LTE-M
   #define SECRET_SIM_PIN ""
 #endif
+#ifndef SECRET_OTA_PUBLIC_KEY        // secrets.h anterieur a la mise a jour a distance
+  #define SECRET_OTA_PUBLIC_KEY ""
+#endif
 
 // ---------------- A CONFIGURER ----------------
 const char* WIFI_SSID     = SECRET_WIFI_SSID;
@@ -20,10 +23,12 @@ const char* GSM_APN       = "TM";                 // Things Mobile (sans identif
 const char* GSM_SIM_PIN   = SECRET_SIM_PIN;
 const char* SERVER_HOST   = "batteries.thibaultbansha.ovh";
 const char* SERVER_PATH   = "/report";
+const char* FIRMWARE_PATH = "/firmware";
 // Racines de confiance du serveur (src/root_ca.h). nullptr = aucune verification :
 // n'importe qui sur le chemin reseau pourrait lire la cle API et forger des commandes.
 const char* SERVER_ROOT_CA = ROOT_CA_BUNDLE;
 const char* API_KEY       = SECRET_API_KEY;
+const char* OTA_PUBLIC_KEY = SECRET_OTA_PUBLIC_KEY;
 
 const BatteryConfig BATTERIES[] = {
   { "AA:BB:CC:DD:EE:01", BLE_ADDR_PUBLIC, "AA:BB:CC:DD:EE:FF" },   // -> "Batterie 1" (remplace par l'adresse du simulateur)

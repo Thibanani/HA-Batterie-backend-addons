@@ -21,6 +21,7 @@ bool networkConnect() {
   DEBUG_PRINTF("Connexion WiFi a %s...\n", WIFI_SSID);
   WiFi.persistent(false);   // n'ecrit pas les identifiants en flash a chaque reveil
   WiFi.mode(WIFI_STA);
+  esp_wifi_start();         // sans effet, sauf apres networkStop() sans redemarrage (essai d'une mise a jour)
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   uint32_t start = millis();
   while (!networkIsConnected() && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {

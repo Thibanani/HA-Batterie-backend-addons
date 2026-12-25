@@ -20,3 +20,7 @@
 // Generer une valeur longue et aleatoire, par exemple :
 //   python -c "import secrets; print(secrets.token_urlsafe(32))"
 #define SECRET_API_KEY       "TON_API_KEY"
+
+// Mise a jour a distance : cle publique qui verifie les paquets .ota ("" = desactivee).
+// Ligne complete affichee par : python tools/paquet_ota.py cle
+#define SECRET_OTA_PUBLIC_KEY ""

@@ -1,5 +1,5 @@
 /*
- * Rapport au serveur en HTTPS : voir report.h.
+ * Echanges avec le serveur en HTTPS : voir report.h.
  *
  * Pile, identique pour tous les transports :
  *   networkTcpClient()  client TCP brut (WiFi ou modem, network_*.cpp)
@@ -13,6 +13,7 @@
 #include <SSLClient.h>
 #include "report.h"
 #include "network.h"
+#include "version.h"
 #include "buffered_client.h"
 #include "debug.h"
 #include "config.h"
@@ -20,7 +21,8 @@
 // Meme User-Agent que l'ancien client HTTP du coeur ESP32, deja accepte par Cloudflare.
 static const char* USER_AGENT = "ESP32HTTPClient";
 
-static String buildPayload(const BatteryConfig &cfg, const BatteryReading &r) {
+static String buildPayload(const BatteryConfig &cfg, const BatteryReading &r,
+                           const FirmwareExchange* firmware) {
   StaticJsonDocument<256> doc;
   doc["battery_mac"]   = cfg.reportId;
   // 2 decimales suffisent (10 mV, 10 mA) : "13.24" au lieu de "13.23799992".
@@ -29,18 +31,38 @@ static String buildPayload(const BatteryConfig &cfg, const BatteryReading &r) {
   doc["soc_pct"]       = r.soc;
   doc["soh_pct"]       = r.soh;
   doc["discharge_off"] = r.dischargeOff;
+  if (firmware != nullptr) {
+    doc["fw"] = FIRMWARE_VERSION;
+    if (firmware->error[0] != '\0') doc["ota_err"] = firmware->error;
+  }
   String payload;
   serializeJson(doc, payload);
   return payload;
 }
 
-// Extrait la derniere commande de decharge de {"commands": [...]}.
-static Cmd parseCommand(const String &body) {
-  StaticJsonDocument<256> doc;
+// Mise a jour demandee : "firmware": {"version": "1.1.0", "size": 737056}, ou rien.
+static void parseFirmware(JsonVariantConst offer, FirmwareExchange &firmware) {
+  if (!offer.isNull()) {
+    const char* version = offer["version"].as<const char*>();
+    if (version == nullptr || !otaVersionValid(version) || !offer["size"].is<uint32_t>()
+        || offer["size"].as<uint32_t>() <= OTA_HEADER_SIZE) {
+      DEBUG_PRINTLN("[HTTP] Mise a jour annoncee invalide : ignoree.");
+      return;
+    }
+    strcpy(firmware.version, version);       // longueur bornee par otaVersionValid()
+    firmware.size = offer["size"].as<uint32_t>();
+  }
+  firmware.answered = true;
+}
+
+// Extrait la derniere commande de decharge de {"commands": [...]}, et la mise a jour demandee.
+static Cmd parseResponse(const String &body, FirmwareExchange* firmware) {
+  StaticJsonDocument<384> doc;               // 256 pour les commandes, 128 pour "firmware"
   if (deserializeJson(doc, body)) {
     DEBUG_PRINTLN("[HTTP] Reponse illisible.");
     return Cmd::None;
   }
+  if (firmware != nullptr) parseFirmware(doc["firmware"], *firmware);
   Cmd result = Cmd::None;
   for (JsonVariant v : doc["commands"].as<JsonArray>()) {
     const char* action = v.as<const char*>();
@@ -63,7 +85,18 @@ static Cmd parseCommand(const String &body) {
 // l'echange de fermeture TLS + TCP.
 static SSLClient           g_tls;
 static BufferedClient<512> g_out(g_tls);
-static HttpClient          g_http(g_out, SERVER_HOST, SERVER_PORT);
+// beginRequest() de la bibliotheque garde les en-tetes de la reponse precedente
+// (Content-Length, chunked) : chaque requete repart ici d'un etat vierge.
+class CleanHttpClient : public HttpClient {
+ public:
+  using HttpClient::HttpClient;
+  void beginRequest() {
+    resetState();
+    setHttpResponseTimeout(HTTP_TIMEOUT_MS);
+    HttpClient::beginRequest();
+  }
+};
+static CleanHttpClient     g_http(g_out, SERVER_HOST, SERVER_PORT);
 static bool                g_httpReady = false;
 
 static void setupHttp() {
@@ -80,21 +113,18 @@ static void setupHttp() {
     g_tls.setInsecure();
     DEBUG_PRINTLN("[HTTP] ATTENTION : certificat du serveur NON verifie (SERVER_ROOT_CA = nullptr).");
   }
-  g_http.setHttpResponseTimeout(HTTP_TIMEOUT_MS);
   g_http.noDefaultRequestHeaders();          // Host et User-Agent ecrits ci-dessous
   g_http.connectionKeepAlive();              // reconnexion automatique si le serveur a ferme
   g_httpReady = true;
 }
 
-enum class SendResult : uint8_t { Ok, Refused, LinkError };
-
-// Une requete POST ; Refused = reponse HTTP autre que 200, LinkError = echec
-// de connexion, d'envoi ou de lecture (connexion fermee, delai depasse...).
-static SendResult sendOnce(const String &payload, Cmd &cmdOut) {
+// Envoie une requete (GET si payload est nullptr) et renvoie le code HTTP de la reponse,
+// ou une valeur negative en cas d'echec de la liaison. La connexion n'est gardee que pour un 200.
+static int sendRequest(const char* path, const String* payload) {
   HttpClient &http = g_http;
   uint32_t start = millis();
-  http.beginRequest();
-  int err = http.post(SERVER_PATH);
+  g_http.beginRequest();
+  int err = payload != nullptr ? http.post(path) : http.get(path);
   if (err != HTTP_SUCCESS) {
     DEBUG_PRINTF("[HTTP] Connexion au serveur impossible (%d).\n", err);
 #ifdef DEBUG_ENABLE
@@ -103,39 +133,39 @@ static SendResult sendOnce(const String &payload, Cmd &cmdOut) {
     DEBUG_PRINTF("[HTTP] Detail TLS : %s\n", errBuf);
 #endif
     http.stop();
-    return SendResult::LinkError;
+    return -1;
   }
   http.sendHeader("Host", SERVER_HOST);
   http.sendHeader("User-Agent", USER_AGENT);
-  http.sendHeader("Content-Type", "application/json");
-  http.sendHeader("Content-Length", (int)payload.length());
   http.sendHeader("X-API-Key", API_KEY);
+  if (payload != nullptr) {
+    http.sendHeader("Content-Type", "application/json");
+    http.sendHeader("Content-Length", (int)payload->length());
+  }
   http.beginBody();
-  http.print(payload);
+  if (payload != nullptr) http.print(*payload);
   http.endRequest();
 
   int code = http.responseStatusCode();
   DEBUG_PRINTF("[HTTP] Reponse : %d (%u ms)\n", code, (unsigned)(millis() - start));
-  if (code != 200) {
-    http.stop();
-    return code < 0 ? SendResult::LinkError : SendResult::Refused;
-  }
-
-  // Reponse attendue : {"commands": [...]}, quelques dizaines d'octets.
-  // Une reponse plus grande n'est pas lue (protection de la memoire).
-  long size = http.contentLength();          // -1 si inconnue (reponse chunked)
-  if (size > (long)MAX_RESPONSE_SIZE) {
-    DEBUG_PRINTF("[HTTP] Reponse trop grande (%ld octets) : ignoree.\n", size);
-    http.stop();
-    return SendResult::Ok;                   // rapport accepte, sans commande exploitable
-  }
-  String body = http.responseBody();         // connexion gardee pour le rapport suivant
-  DEBUG_PRINTLN("[HTTP] " + body);
-  if (body.length() <= MAX_RESPONSE_SIZE) cmdOut = parseCommand(body);
-  return SendResult::Ok;
+  if (code != 200) http.stop();
+  return code;
 }
 
-bool postReport(const BatteryConfig &cfg, const BatteryReading &r, Cmd &cmdOut) {
+// Le serveur a pu fermer la connexion gardee depuis la requete precedente :
+// dans ce cas seulement, un second essai sur une connexion neuve.
+static int sendWithRetry(const char* path, const String* payload) {
+  bool reused = g_out.connected();
+  int code = sendRequest(path, payload);
+  if (code < 0 && reused) {
+    DEBUG_PRINTLN("[HTTP] Connexion gardee perdue : nouvel essai.");
+    code = sendRequest(path, payload);
+  }
+  return code;
+}
+
+bool postReport(const BatteryConfig &cfg, const BatteryReading &r, Cmd &cmdOut,
+                FirmwareExchange* firmware) {
   cmdOut = Cmd::None;
   if (!networkIsConnected()) {
     DEBUG_PRINTLN("[HTTP] Pas de reseau : rapport ignore.");
@@ -143,16 +173,64 @@ bool postReport(const BatteryConfig &cfg, const BatteryReading &r, Cmd &cmdOut) 
   }
   setupHttp();
 
-  String payload = buildPayload(cfg, r);
+  String payload = buildPayload(cfg, r, firmware);
   DEBUG_PRINTLN("[HTTP] POST " + payload);
+  if (sendWithRetry(SERVER_PATH, &payload) != 200) return false;
 
-  // Le serveur a pu fermer la connexion gardee depuis le rapport precedent :
-  // dans ce cas seulement, un second essai sur une connexion neuve.
-  bool reused = g_out.connected();
-  SendResult res = sendOnce(payload, cmdOut);
-  if (res == SendResult::LinkError && reused) {
-    DEBUG_PRINTLN("[HTTP] Connexion gardee perdue : nouvel essai.");
-    res = sendOnce(payload, cmdOut);
+  // Reponse attendue : {"commands": [...]}, quelques dizaines d'octets.
+  // Une reponse plus grande n'est pas lue (protection de la memoire).
+  long size = g_http.contentLength();        // -1 si inconnue (reponse chunked)
+  if (size > (long)MAX_RESPONSE_SIZE) {
+    DEBUG_PRINTF("[HTTP] Reponse trop grande (%ld octets) : ignoree.\n", size);
+    g_http.stop();
+    return true;                             // rapport accepte, sans commande exploitable
   }
-  return res == SendResult::Ok;
+  String body = g_http.responseBody();       // connexion gardee pour la requete suivante
+  DEBUG_PRINTLN("[HTTP] " + body);
+  if (body.length() <= MAX_RESPONSE_SIZE) cmdOut = parseResponse(body, firmware);
+  return true;
+}
+
+// ---------------- Mise a jour a distance ----------------
+bool firmwareOpen(const char* version, uint32_t offset, uint32_t length) {
+  if (!networkIsConnected()) return false;
+  setupHttp();
+  char path[96];
+  snprintf(path, sizeof(path), "%s?version=%s&offset=%u&length=%u",
+           FIRMWARE_PATH, version, (unsigned)offset, (unsigned)length);
+  if (sendWithRetry(path, nullptr) != 200) return false;
+
+  long size = g_http.contentLength();        // lit la fin des en-tetes ; -1 si absente
+  if (!g_http.endOfHeadersReached() || g_http.isResponseChunked() || size != (long)length) {
+    DEBUG_PRINTF("[HTTP] Bloc refuse : %ld octets annonces au lieu de %u.\n", size, (unsigned)length);
+    g_http.stop();
+    return false;
+  }
+  return true;
+}
+
+bool firmwareRead(uint8_t* buf, size_t length, uint32_t maxMs) {
+  uint32_t start = millis(), lastData = start;
+  size_t done = 0;
+  while (done < length) {
+    int n = g_http.read(buf + done, length - done);
+    uint32_t now = millis();
+    if (n > 0) {
+      done += n;
+      lastData = now;
+    } else if (!g_out.connected()) {
+      break;
+    } else {
+      delay(10);
+    }
+    if (now - lastData >= HTTP_TIMEOUT_MS || now - start >= maxMs) break;
+  }
+  if (done == length) return true;
+  DEBUG_PRINTF("[HTTP] Bloc interrompu (%u / %u octets).\n", (unsigned)done, (unsigned)length);
+  g_http.stop();
+  return false;
+}
+
+void reportClose() {
+  if (g_httpReady) g_http.stop();
 }

@@ -5,6 +5,10 @@ Assistant, donc les entites apparaissent automatiquement, sans YAML a
 ecrire), et renvoie la commande en attente (coupure / retablissement
 de la decharge) a appliquer au prochain reveil de l'ESP32.
 
+Sert aussi a la passerelle son nouveau firmware (GET /firmware) : l'utilisateur
+depose un paquet .ota dans OTA_DIR puis lance l'installation depuis Home
+Assistant (voir ARCHITECTURE.md, section 8).
+
 Ecrit uniquement avec la bibliotheque standard (http.server, sqlite3,
 json, secrets) + paho-mqtt, pour rester leger et eviter toute dependance a
 compiler sur l'image Alpine/ARM de l'add-on.
@@ -12,21 +16,28 @@ compiler sur l'image Alpine/ARM de l'add-on.
 Variables d'environnement (injectees par run.sh via bashio) :
   API_KEY, SENSOR_EXPIRE_AFTER, MQTT_HOST, MQTT_PORT, MQTT_USERNAME,
   MQTT_PASSWORD, DB_PATH
+OTA_DIR (dossier des paquets .ota) vaut /config par defaut : le dossier de
+l'add-on, monte par Home Assistant (config.yaml, map: addon_config).
 La liste des batteries est lue dans les options de l'add-on (OPTIONS_PATH,
 /data/options.json par defaut).
 """
 
+import hashlib
 import json
 import os
 import re
 import secrets
 import signal
 import sqlite3
+import struct
 import threading
+import time
 import traceback
 from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
+from urllib.parse import parse_qsl
 
 import paho.mqtt.client as mqtt
 
@@ -154,6 +165,13 @@ def init_db():
                 mac TEXT PRIMARY KEY, action TEXT
             )"""
         )
+        # Mise a jour de la passerelle : fw_version, requested_version,
+        # last_result, last_result_at.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS gateway_state (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+            )"""
+        )
 
 
 # ---------------- MQTT (paho-mqtt 1.6.x, API "v1") ----------------
@@ -238,6 +256,402 @@ def mqtt_callback(func):
     return wrapper
 
 
+# ---------------- Mise a jour de la passerelle (ARCHITECTURE.md, section 8) ----------------
+OTA_DIR = os.environ.get("OTA_DIR") or "/config"
+OTA_SCAN_INTERVAL_S = 60
+MAX_OTA_FILES = 20                          # au-dela, les plus anciens sont ignores
+MAX_OTA_IMAGE_SIZE = 0x640000               # 6400 Ko : emplacement d'application de la carte
+MAX_FIRMWARE_CHUNK = 65536                  # octets par GET /firmware
+FIRMWARE_SEND_SIZE = 8192                   # octets par envoi : SOCKET_TIMEOUT_S vaut pour chacun
+OTA_PROGRESS_STEP = 5                       # pas (en %) de la progression publiee et journalisee
+
+# En-tete : magique, format, taille de l'image, version, carte, SHA-256, signature.
+OTA_HEADER = struct.Struct("<8sII32s16s32s64s")
+OTA_MAGIC = b"HABGWOTA"
+OTA_FORMAT = 1
+OTA_BOARDS = ("esp32dev", "lilygo")         # a version egale, la derniere l'emporte
+_VERSION_PART = r"(?:0|[1-9][0-9]{0,2})"    # 0 a 999, sans zero initial
+VERSION_RE = re.compile(rf"{_VERSION_PART}\.{_VERSION_PART}\.{_VERSION_PART}")
+
+# Codes de "ota_err" envoyes par la passerelle -> texte affiche dans Home Assistant.
+OTA_ERRORS = {
+    "no_key": "mise à jour à distance désactivée, la passerelle n'a pas de clé publique",
+    "header": "paquet refusé, en-tête invalide",
+    "signature": "paquet refusé, signature invalide",
+    "board": "paquet refusé, prévu pour une autre carte",
+    "version": "paquet refusé, version non supérieure à celle en service",
+    "space": "paquet trop grand pour la mémoire de la passerelle",
+    "flash": "erreur d'écriture dans la mémoire de la passerelle",
+    "download": "téléchargement impossible après plusieurs essais",
+    "hash": "fichier téléchargé corrompu, rien n'a été installé",
+    "boot": "impossible de démarrer sur la nouvelle version, l'ancienne est conservée",
+    "rollback": "la nouvelle version n'a pas fonctionné, retour à l'ancienne",
+}
+
+OTA_ERROR_RE = re.compile(r"[a-z_]{1,20}")   # un code inconnu est affiche tel quel
+
+UPDATE_TOPIC = f"{DISCOVERY_PREFIX}/update/gateway_firmware"
+RESULT_TOPIC = f"{DISCOVERY_PREFIX}/sensor/gateway_firmware_result"
+INSTALL_PAYLOAD = b"INSTALL"
+
+
+class InvalidPackage(ValueError):
+    pass
+
+
+class OtaPackage(NamedTuple):
+    name: str       # nom du fichier
+    version: str
+    board: str
+    header: bytes   # identifie le contenu (contient le SHA-256 et la signature)
+    data: bytes     # paquet complet, en-tete compris
+
+
+# Protege ota_package, ota_progress et toute sequence lecture-decision-ecriture de
+# gateway_state. Toujours pris AVANT db_lock, jamais a l'interieur d'un "with db()".
+ota_lock = threading.RLock()
+ota_package = None      # paquet retenu, le seul dont les octets restent en memoire
+ota_progress = None     # % telecharge par la passerelle (None : pas commence)
+# Reserves au parcours du dossier : nom -> (etat du fichier, paquet sans octets ou None).
+_ota_files = {}
+_ota_notices = set()    # avertissements du dernier parcours, pour ne pas les repeter
+
+
+def version_key(version: str) -> tuple:
+    return tuple(int(part) for part in version.split("."))
+
+
+def get_gateway_state() -> dict:
+    with db() as conn:
+        return dict(conn.execute("SELECT key, value FROM gateway_state").fetchall())
+
+
+def set_gateway_state(**changes):
+    """Enregistre les valeurs donnees (None = effacer) ; date tout nouveau resultat."""
+    if "last_result" in changes:
+        changes["last_result_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    with db() as conn:
+        for key, value in changes.items():
+            if value is None:
+                conn.execute("DELETE FROM gateway_state WHERE key = ?", (key,))
+            else:
+                conn.execute(
+                    "INSERT INTO gateway_state (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, value),
+                )
+
+
+def parse_ota_package(name: str, data: bytes) -> OtaPackage:
+    """Valide un paquet .ota (sauf la signature, verifiee par la passerelle)."""
+    if len(data) < OTA_HEADER.size:
+        raise InvalidPackage("fichier incomplet")
+    magic, fmt, size, version, board, digest, _ = OTA_HEADER.unpack_from(data)
+    if magic != OTA_MAGIC:
+        raise InvalidPackage("ce n'est pas un paquet de mise a jour")
+    if fmt != OTA_FORMAT:
+        raise InvalidPackage(f"format {fmt} inconnu")
+    if size == 0 or size != len(data) - OTA_HEADER.size:
+        raise InvalidPackage("taille incorrecte (copie en cours ou fichier tronque)")
+    # Un octet non ASCII ou nul au milieu reste dans le texte et fait echouer la suite.
+    version = version.rstrip(b"\0").decode("latin-1")
+    board = board.rstrip(b"\0").decode("latin-1")
+    if not VERSION_RE.fullmatch(version):
+        raise InvalidPackage("version invalide")
+    if board not in OTA_BOARDS:
+        raise InvalidPackage("carte inconnue")
+    if hashlib.sha256(memoryview(data)[OTA_HEADER.size:]).digest() != digest:
+        raise InvalidPackage("SHA-256 incorrect (fichier corrompu ou copie en cours)")
+    return OtaPackage(name, version, board, data[:OTA_HEADER.size], data)
+
+
+def _file_state(path: str) -> tuple:
+    st = os.stat(path, follow_symlinks=False)
+    return st.st_size, st.st_mtime_ns
+
+
+def load_ota_file(name: str, state: tuple):
+    """Lit et valide un fichier ; None s'il change pendant la lecture (copie en cours)."""
+    path = os.path.join(OTA_DIR, name)
+    max_size = OTA_HEADER.size + MAX_OTA_IMAGE_SIZE
+    if state[0] > max_size:
+        raise InvalidPackage(f"fichier trop grand (max {max_size} octets)")
+    with open(path, "rb") as f:
+        data = f.read(max_size + 1)
+    if _file_state(path) != state:
+        return None
+    return parse_ota_package(name, data)
+
+
+def list_ota_files(notices: set):
+    """{nom: etat} des fichiers *.ota de OTA_DIR ; None si le dossier est illisible."""
+    files = {}
+    try:
+        with os.scandir(OTA_DIR) as entries:
+            for entry in entries:
+                if entry.name.endswith(".ota") and entry.is_file(follow_symlinks=False):
+                    try:
+                        files[entry.name] = _file_state(entry.path)
+                    except FileNotFoundError:
+                        pass  # supprime entre-temps
+    except FileNotFoundError:
+        notices.add(f"Dossier {OTA_DIR} absent : pas de mise a jour de la passerelle")
+    except OSError as e:
+        notices.add(f"Dossier {OTA_DIR} illisible : {e.strerror}")
+        return None
+    if len(files) > MAX_OTA_FILES:
+        notices.add(f"Plus de {MAX_OTA_FILES} paquets .ota : les plus anciens sont ignores")
+    recent = sorted(files.items(), key=lambda item: (item[1][1], item[0]), reverse=True)
+    return dict(recent[:MAX_OTA_FILES])
+
+
+def scan_ota_dir():
+    """Parcourt OTA_DIR et choisit le paquet a proposer (version la plus haute)."""
+    global _ota_notices
+    notices = set()
+    files = list_ota_files(notices)
+    if files is not None:
+        packages = _read_packages(files, notices)
+        _choose_package(packages, set(files) - {p.name for p in packages}, notices)
+    for notice in sorted(notices - _ota_notices):
+        log(notice)
+    _ota_notices = notices
+
+
+def _read_packages(files: dict, notices: set) -> list:
+    """Paquets valides (sans leurs octets) ; ne relit que les fichiers modifies."""
+    global _ota_files
+    known = {}
+    for name, state in files.items():
+        if name in _ota_files and _ota_files[name][0] == state:
+            known[name] = _ota_files[name]
+            continue
+        try:
+            package = load_ota_file(name, state)
+        except InvalidPackage as e:
+            log(f"Paquet ignore : {name!r} : {e}")
+            known[name] = (state, None)
+        except OSError as e:
+            notices.add(f"Paquet illisible : {name!r} : {e.strerror}")
+        else:
+            if package:
+                known[name] = (state, package._replace(data=b""))
+    _ota_files = known
+    return [package for _, package in known.values() if package]
+
+
+def _choose_package(packages: list, unusable: set, notices: set):
+    """Retient un paquet ; annule l'installation demandee si le sien n'est plus la."""
+    global ota_package, ota_progress
+    with ota_lock:
+        requested = get_gateway_state().get("requested_version")
+        current = ota_package
+        if requested:
+            same_version = [p for p in packages if p.version == requested]
+            # Installation en cours : on garde le meme contenu jusqu'au bout, meme si une
+            # version plus haute arrive ou si le fichier est en train d'etre recopie.
+            if current and current.version == requested:
+                kept = [p for p in same_version if p.header == current.header]
+                if not kept and current.name in unusable:
+                    return
+            else:
+                kept = same_version
+            if kept:
+                packages = kept
+
+        # A egalite complete, le nom du fichier rend le choix stable.
+        chosen = max(packages, default=None, key=lambda p: (
+            version_key(p.version), OTA_BOARDS.index(p.board), p.name))
+        if chosen and len({p.board for p in packages if p.version == chosen.version}) > 1:
+            notices.add(f"Version {chosen.version} presente pour deux cartes : "
+                        f"{chosen.board} retenue ({chosen.name!r})")
+        if chosen and current and chosen.header == current.header:
+            chosen = current
+        elif chosen:
+            try:
+                chosen = load_ota_file(chosen.name, _ota_files[chosen.name][0])
+            except (OSError, InvalidPackage):
+                chosen = None
+            if chosen is None:
+                return  # modifie a l'instant : on decidera au prochain passage
+
+        cancelled = requested and not (chosen and kept)
+        if chosen is current and not cancelled:
+            return
+        ota_package = chosen
+        if chosen is not current:
+            log(f"Mise a jour de la passerelle disponible : {chosen.version} ({chosen.board}, "
+                f"{len(chosen.data)} octets, {chosen.name!r})" if chosen
+                else "Plus de mise a jour de la passerelle disponible")
+        if cancelled:
+            ota_progress = None
+            reason = ("le paquet a été remplacé, relancer l'installation" if same_version
+                      else "installation annulée, le paquet a été retiré")
+            log(f"Installation de {requested} annulee : paquet retire ou remplace")
+            set_gateway_state(requested_version=None, last_result=f"{requested} : {reason}")
+        publish_firmware_state(mqtt_client)
+
+
+def ota_scan_loop():
+    while True:
+        time.sleep(OTA_SCAN_INTERVAL_S)
+        safe_scan_ota_dir()
+
+
+def safe_scan_ota_dir():
+    try:
+        scan_ota_dir()
+    except Exception:  # ni le demarrage ni le thread ne doivent s'arreter
+        log("Erreur pendant la recherche des paquets de mise a jour :")
+        traceback.print_exc()
+
+
+def publish_firmware_discovery(client):
+    device = {
+        "identifiers": ["battery_gateway"],
+        "name": "Passerelle",
+        "manufacturer": "LILYGO",
+        "model": "T-SIM7080G-S3",
+    }
+    update = {
+        "name": "Mise à jour",
+        "unique_id": "gateway_firmware",
+        "title": "Firmware de la passerelle",
+        "device_class": "firmware",
+        "state_topic": f"{UPDATE_TOPIC}/state",
+        "command_topic": f"{UPDATE_TOPIC}/set",
+        "payload_install": INSTALL_PAYLOAD.decode(),
+        "availability_topic": AVAILABILITY_TOPIC,
+        "device": device,
+    }
+    result = {
+        "name": "Résultat de la mise à jour",
+        "unique_id": "gateway_firmware_result",
+        "state_topic": f"{RESULT_TOPIC}/state",
+        "icon": "mdi:update",
+        "entity_category": "diagnostic",
+        "availability_topic": AVAILABILITY_TOPIC,
+        "device": device,
+    }
+    client.publish(f"{UPDATE_TOPIC}/config", json.dumps(update), retain=True)
+    client.publish(f"{RESULT_TOPIC}/config", json.dumps(result), retain=True)
+
+
+def publish_firmware_state(client):
+    with ota_lock:  # garde les publications dans l'ordre des changements
+        state = get_gateway_state()
+        installed = state.get("fw_version")
+        latest = installed
+        # Un paquet plus ancien que la version en service n'est pas une mise a jour.
+        if ota_package and (installed is None
+                            or version_key(ota_package.version) > version_key(installed)):
+            latest = ota_package.version
+        in_progress = "requested_version" in state
+        payload = {
+            "in_progress": in_progress,
+            "update_percentage": ota_progress if in_progress else None,
+        }
+        # Home Assistant refuse null pour les versions : cle omise si inconnue.
+        if installed:
+            payload["installed_version"] = installed
+        if latest:
+            payload["latest_version"] = latest
+        client.publish(f"{UPDATE_TOPIC}/state", json.dumps(payload), retain=True)
+        if "last_result" in state:
+            client.publish(f"{RESULT_TOPIC}/state", state["last_result"], retain=True)
+
+
+def request_install():
+    """L'utilisateur a demande l'installation dans Home Assistant."""
+    global ota_progress
+    with ota_lock:
+        state = get_gateway_state()
+        installed = state.get("fw_version")
+        if "requested_version" in state:
+            log(f"Installation de {state['requested_version']} deja demandee")
+            return
+        if ota_package is None:
+            refusal = "aucun paquet disponible"
+        elif installed is None:
+            refusal = "version de la passerelle inconnue, attendre son prochain rapport"
+        elif version_key(ota_package.version) <= version_key(installed):
+            refusal = f"{ota_package.version} n'est pas plus récente que {installed}, en service"
+        else:
+            refusal = None
+        if refusal:
+            log(f"Installation refusee : {refusal}")
+            set_gateway_state(last_result=f"Installation refusée : {refusal}")
+        else:
+            version = ota_package.version
+            log(f"Installation de {version} demandee : la passerelle la fera a son prochain rapport")
+            ota_progress = None
+            set_gateway_state(
+                requested_version=version,
+                last_result=f"{version} : installation demandée, en attente de la passerelle",
+            )
+        publish_firmware_state(mqtt_client)
+
+
+def handle_gateway_report(fw, ota_err):
+    """Traite les champs "fw" et "ota_err" ; renvoie la mise a jour a proposer, ou None."""
+    global ota_progress
+    if fw is None and ota_err is None:
+        return None
+    with ota_lock:
+        state = get_gateway_state()
+        requested = state.get("requested_version")
+        changes = {}
+        if ota_err:
+            version, code = ota_err
+            log(f"Mise a jour {version} en echec sur la passerelle : {code}")
+            changes["last_result"] = f"{version} : {OTA_ERRORS.get(code, f'échec ({code})')}"
+            if version == requested:
+                requested = changes["requested_version"] = None
+        if fw and fw != state.get("fw_version"):
+            log(f"Version de la passerelle : {fw}")
+            changes["fw_version"] = fw
+        if fw and requested and version_key(fw) >= version_key(requested):
+            # Plus haute que la version demandee : passerelle reprogrammee par cable.
+            log(f"Mise a jour {requested} terminee (version en service : {fw})")
+            changes["last_result"] = (
+                f"{fw} : mise à jour réussie" if fw == requested
+                else f"{requested} : installation annulée, version {fw} déjà en service")
+            requested = changes["requested_version"] = None
+        if changes:
+            if requested is None:
+                ota_progress = None
+            set_gateway_state(**changes)
+            publish_firmware_state(mqtt_client)
+        if fw and requested and ota_package and ota_package.version == requested:
+            return {"version": requested, "size": len(ota_package.data)}
+    return None
+
+
+def get_requested_package(version: str):
+    """Paquet dont l'installation est demandee, s'il s'agit de cette version."""
+    with ota_lock:
+        if (ota_package and ota_package.version == version
+                and get_gateway_state().get("requested_version") == version):
+            return ota_package
+    return None
+
+
+def record_firmware_progress(package: OtaPackage, end: int):
+    """Met a jour la progression apres l'envoi des octets du paquet jusqu'a "end"."""
+    global ota_progress
+    with ota_lock:
+        if get_requested_package(package.version) is not package:
+            return  # demande terminee ou annulee pendant l'envoi
+        if end <= OTA_HEADER.size and ota_progress is not None:
+            return  # en-tete relu avant une reprise : ne pas repartir de 0 %
+        percent = end * 100 // len(package.data)
+        percent -= percent % OTA_PROGRESS_STEP
+        if percent != ota_progress:
+            ota_progress = percent
+            log(f"Mise a jour {package.version} : {percent} % envoyes a la passerelle")
+            publish_firmware_state(mqtt_client)
+
+
 @mqtt_callback
 def on_connect(client, userdata, flags, rc):
     if rc != 0:
@@ -247,6 +661,9 @@ def on_connect(client, userdata, flags, rc):
     for slug in BATTERIES.values():
         publish_discovery(client, slug)
         client.subscribe(command_topic(slug), qos=1)
+    publish_firmware_discovery(client)
+    publish_firmware_state(client)
+    client.subscribe(f"{UPDATE_TOPIC}/set", qos=1)
     client.publish(AVAILABILITY_TOPIC, "online", qos=1, retain=True)
 
 
@@ -263,6 +680,15 @@ def on_disconnect(client, userdata, rc):
 
 @mqtt_callback
 def on_message(client, userdata, msg):
+    if msg.topic == f"{UPDATE_TOPIC}/set":
+        if msg.retain:
+            # Rejoue par le broker a chaque connexion : ce n'est pas un clic.
+            log("Demande d'installation ignoree : message MQTT retenu")
+        elif msg.payload != INSTALL_PAYLOAD:
+            log(f"Demande d'installation ignoree : valeur inattendue {msg.payload[:20]!r}")
+        else:
+            request_install()
+        return
     # L'utilisateur a bascule le switch "decharge" dans Home Assistant.
     mac = next((m for m, s in BATTERIES.items() if command_topic(s) == msg.topic), None)
     if not mac:
@@ -327,6 +753,24 @@ def _number(data: dict, key: str, integer: bool = False):
     return value
 
 
+# Champs de mise a jour mal formes : ignores, jamais refuses. La passerelle les repete
+# jusqu'a ce qu'un rapport soit accepte : un refus bloquerait les mesures et les
+# commandes de decharge.
+def _version(value):
+    if isinstance(value, str) and VERSION_RE.fullmatch(value):
+        return value
+    log(f"Champ fw ignore : {str(value)[:40]!r}")
+    return None
+
+
+def _ota_error(value):
+    version, _, code = value.partition(":") if isinstance(value, str) else ("", "", "")
+    if VERSION_RE.fullmatch(version) and OTA_ERROR_RE.fullmatch(code):
+        return version, code
+    log(f"Champ ota_err ignore : {str(value)[:40]!r}")
+    return None
+
+
 def parse_report(data) -> dict:
     """Valide le JSON d'un rapport ; renvoie un dict normalise ou leve InvalidReport."""
     if not isinstance(data, dict):
@@ -344,7 +788,30 @@ def parse_report(data) -> dict:
         "soc": _number(data, "soc_pct", integer=True),
         "soh": _number(data, "soh_pct", integer=True),
         "discharge_off": discharge_off,
+        # Facultatifs : absents des rapports d'une passerelle ancienne.
+        "fw": _version(data["fw"]) if "fw" in data else None,
+        "ota_err": _ota_error(data["ota_err"]) if "ota_err" in data else None,
     }
+
+
+def parse_firmware_query(query: str) -> tuple:
+    """Valide "version=X.Y.Z&offset=N&length=L" ; renvoie (version, offset, length)."""
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=3)
+    except ValueError:
+        raise HttpError(400, "parametres invalides")
+    params = dict(pairs)
+    if len(pairs) != 3 or set(params) != {"version", "offset", "length"}:
+        raise HttpError(400, "parametres attendus : version, offset et length, une fois chacun")
+    if not VERSION_RE.fullmatch(params["version"]):
+        raise HttpError(400, "version invalide")
+    for key in ("offset", "length"):
+        if not re.fullmatch(r"[0-9]{1,8}", params[key]):
+            raise HttpError(400, f"{key} invalide")
+    offset, length = int(params["offset"]), int(params["length"])
+    if not 1 <= length <= MAX_FIRMWARE_CHUNK:
+        raise HttpError(400, f"length hors plage (1 a {MAX_FIRMWARE_CHUNK})")
+    return params["version"], offset, length
 
 
 # ---------------- Serveur HTTP ----------------
@@ -358,6 +825,7 @@ class HttpError(Exception):
 class Handler(BaseHTTPRequestHandler):
     server_version = "BatteryBackend"   # ne divulgue pas la version de Python
     timeout = SOCKET_TIMEOUT_S
+    streaming = False                   # True : envoi d'un bloc de firmware commence
 
     def version_string(self):
         return self.server_version
@@ -383,7 +851,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             log("Erreur interne pendant le traitement d'une requete :")
             traceback.print_exc()
-            self._send_json(500, {"error": "erreur interne"})
+            if self.streaming:  # en-tetes deja partis : ne rien ajouter aux octets du bloc
+                self.close_connection = True
+            else:
+                self._send_json(500, {"error": "erreur interne"})
 
     def _require_api_key(self):
         if not api_key_valid(self.headers.get("X-API-Key")):
@@ -416,12 +887,37 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch(self._handle_post)
 
+    def _send_firmware(self, query: str):
+        version, offset, length = parse_firmware_query(query)
+        package = get_requested_package(version)
+        if package is None:
+            raise HttpError(404, "version non demandee")
+        end = offset + length
+        if end > len(package.data):
+            raise HttpError(400, "bloc hors du paquet")
+        self.streaming = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store, no-transform")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        # Le timeout de la socket borne chaque write() en entier : par petits envois,
+        # une liaison lente mais vivante n'est pas coupee.
+        for start in range(offset, end, FIRMWARE_SEND_SIZE):
+            self.wfile.write(package.data[start:min(start + FIRMWARE_SEND_SIZE, end)])
+        record_firmware_progress(package, end)
+
     def _handle_get(self):
+        path, _, query = self.path.partition("?")
         if self.path == "/health":
             self._send_json(200, {"status": "ok"})
         elif self.path == "/status":
             self._require_api_key()
             self._send_json(200, get_all_status())
+        elif path == "/firmware":
+            self._require_api_key()
+            self._send_firmware(query)
         else:
             raise HttpError(404, "not found")
 
@@ -444,6 +940,9 @@ class Handler(BaseHTTPRequestHandler):
         voltage, current = report["voltage"], report["current"]
         soc, soh = report["soc"], report["soh"]
         discharge_off = report["discharge_off"]
+
+        # Avant de retirer la commande en attente : une erreur ici ne doit pas la perdre.
+        firmware = handle_gateway_report(report["fw"], report["ota_err"])
 
         with db() as conn:
             conn.execute(
@@ -472,7 +971,15 @@ class Handler(BaseHTTPRequestHandler):
             retain=True,
         )
 
-        self._send_json(200, {"commands": [pending] if pending else []})
+        response = {"commands": [pending] if pending else []}
+        if firmware:
+            response["firmware"] = firmware
+        self._send_json(200, response)
+
+    def log_request(self, code="-", size="-"):
+        # Firmware : la progression est journalisee a la place de chaque bloc.
+        if not self.streaming:
+            super().log_request(code, size)
 
     def log_message(self, fmt, *args):
         log(f"{self.address_string()} - {fmt % args}")
@@ -564,6 +1071,10 @@ def main():
     check_expire_after()
     log("Batteries : " + (", ".join(f"{slug} ({bid})" for bid, slug in BATTERIES.items()) or "aucune"))
     init_db()
+    # Premier passage avant de repondre : une installation demandee avant un
+    # redemarrage de l'add-on reprend des le premier rapport.
+    safe_scan_ota_dir()
+    threading.Thread(target=ota_scan_loop, daemon=True).start()
     start_mqtt()
 
     server = make_server()

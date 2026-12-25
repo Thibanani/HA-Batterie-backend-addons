@@ -7,12 +7,14 @@ MQTT est remplace par un faux client : aucun broker n'est necessaire.
 """
 
 import contextlib
+import hashlib
 import http.client
 import io
 import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,12 +29,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 _TMP = tempfile.TemporaryDirectory()
 os.environ["DB_PATH"] = os.path.join(_TMP.name, "test.db")
 os.environ["API_KEY"] = "cle-de-test-suffisamment-longue"
+os.environ["OTA_DIR"] = os.path.join(_TMP.name, "ota")
 os.environ["OPTIONS_PATH"] = os.path.join(_TMP.name, "absent.json")  # -> batteries par defaut
 
 import main  # noqa: E402
 
 API_KEY = os.environ["API_KEY"]
 KNOWN_ID = next(iter(main.BATTERIES))
+UPDATE = "homeassistant/update/gateway_firmware"
+RESULT = "homeassistant/sensor/gateway_firmware_result"
 
 
 class FakeMessageInfo:
@@ -97,6 +102,7 @@ class BackendTestCase(unittest.TestCase):
         with main.db() as conn:
             conn.execute("DELETE FROM pending_commands")
             conn.execute("DELETE FROM battery_state")
+            conn.execute("DELETE FROM gateway_state")
 
     def request(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -303,9 +309,10 @@ class PendingCommandTests(BackendTestCase):
 
 
 class FakeMessage:
-    def __init__(self, topic, payload):
+    def __init__(self, topic, payload, retain=False):
         self.topic = topic
         self.payload = payload
+        self.retain = retain
 
 
 class MqttCallbackTests(BackendTestCase):
@@ -357,10 +364,10 @@ class MqttCallbackTests(BackendTestCase):
             main.on_connect(self.mqtt, None, {}, 0)
         self.assertEqual(
             sorted(self.mqtt.subscribed),
-            sorted(main.command_topic(s) for s in main.BATTERIES.values()),
+            sorted([main.command_topic(s) for s in main.BATTERIES.values()] + [UPDATE + "/set"]),
         )
         configs = [t for t, _, retain in self.mqtt.published if t.endswith("/config") and retain]
-        self.assertEqual(len(configs), 5 * len(main.BATTERIES))
+        self.assertEqual(len(configs), 5 * len(main.BATTERIES) + 2)
 
 
 class HomeAssistantEntityTests(BackendTestCase):
@@ -474,6 +481,491 @@ class BatteryOptionsTests(unittest.TestCase):
         batteries, out = self.load({"batteries": []})
         self.assertEqual(batteries, {})
         self.assertIn("aucune batterie valide", out)
+
+
+def make_package(version="1.1.0", board="lilygo", image=None, **overrides):
+    """Paquet .ota du contrat (ARCHITECTURE.md, 8.1), avec une signature factice."""
+    if image is None:
+        image = bytes(range(256)) * 400
+    fields = {"magic": b"HABGWOTA", "format": 1, "size": len(image), "version": version.encode(),
+              "board": board.encode(), "sha": hashlib.sha256(image).digest(), "signature": b"S" * 64}
+    fields.update(overrides)
+    header = struct.pack("<8sII32s16s32s64s", *fields.values())
+    assert len(header) == 160
+    return header + image
+
+
+class OtaTestCase(BackendTestCase):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.addCleanup(setattr, main, "OTA_DIR", main.OTA_DIR)
+        main.OTA_DIR = tmp.name
+        self.forget_memory()
+
+    @staticmethod
+    def forget_memory():
+        """Etat en memoire apres un redemarrage de l'add-on."""
+        main.ota_package = main.ota_progress = None
+        main._ota_files, main._ota_notices = {}, set()
+
+    def drop(self, data, name="passerelle.ota"):
+        path = os.path.join(self.dir, name)
+        previous = os.stat(path).st_mtime_ns if os.path.exists(path) else 0
+        with open(path, "wb") as f:
+            f.write(data)
+        # Horloge du systeme de fichiers peu precise : garantit une date differente.
+        mtime = max(os.stat(path).st_mtime_ns, previous + 1_000_000)
+        os.utime(path, ns=(mtime, mtime))
+
+    def remove(self, name="passerelle.ota"):
+        os.remove(os.path.join(self.dir, name))
+
+    def scan(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            main.scan_ota_dir()
+        return out.getvalue()
+
+    def available(self):
+        return main.ota_package and main.ota_package.version
+
+    def install(self, payload=b"INSTALL", retain=False):
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_message(self.mqtt, None, FakeMessage(UPDATE + "/set", payload, retain))
+
+    def requested(self):
+        return main.get_gateway_state().get("requested_version")
+
+    def report(self, **fields):
+        status, payload, _ = self.post_report(valid_report(**fields))
+        self.assertEqual(status, 200, payload)
+        return payload
+
+    def firmware(self, query, key=API_KEY):
+        return self.request("GET", "/firmware" + query, headers={"X-API-Key": key} if key else {})
+
+    def block(self, version, offset, length):
+        return self.firmware(f"?version={version}&offset={offset}&length={length}")
+
+    def last(self, topic):
+        return next((p for t, p, _ in reversed(self.mqtt.published) if t == topic), None)
+
+    def state(self):
+        return json.loads(self.last(UPDATE + "/state"))
+
+    def result(self):
+        return self.last(RESULT + "/state")
+
+    def ready(self, data=None):
+        """Passerelle en 1.0.0, paquet 1.1.0 depose, installation demandee."""
+        data = data or make_package()
+        self.report(fw="1.0.0")
+        self.drop(data)
+        self.scan()
+        self.install()
+        self.assertEqual(self.requested(), "1.1.0")
+        return data
+
+
+class OtaDetectionTests(OtaTestCase):
+    def test_valid_package_is_offered(self):
+        data = make_package()
+        self.drop(data)
+        self.assertIn("1.1.0", self.scan())
+        self.assertEqual((self.available(), main.ota_package.data), ("1.1.0", data))
+        self.assertEqual(self.state(), {"latest_version": "1.1.0", "in_progress": False,
+                                        "update_percentage": None})
+
+    def test_invalid_packages_are_logged_once_per_state(self):
+        good = make_package()
+        cases = {
+            "vide": b"",
+            "en-tete seul": good[:100],
+            "tronque": good[:-1],
+            "octet en trop": good + b"x",
+            "sha": good[:-1] + b"\x01",
+            "magique": make_package(magic=b"AUTRECHO"),
+            "format": make_package(format=2),
+            "image vide": make_package(image=b""),
+            "carte": make_package(board="autre"),
+            "carte bourree": make_package(board="lilygo\0x"),
+        }
+        for version in ["1.1", "1.1.0.0", "1.1.1000", "01.1.0", "v1.1.0", "1.1.0\n", "1.1.0\0x", ""]:
+            cases[f"version {version!r}"] = make_package(version)
+        for label, data in cases.items():
+            with self.subTest(label):
+                self.drop(data)
+                self.assertIn("Paquet ignore", self.scan())
+                self.assertIsNone(self.available())
+                self.assertEqual(self.scan(), "")
+        self.drop(good)
+        self.scan()
+        self.assertEqual(self.available(), "1.1.0")
+
+    def test_unchanged_files_are_not_read_again(self):
+        self.drop(make_package())
+        self.drop(b"x" * 500, "faux.ota")
+        self.scan()
+        saved, main.load_ota_file = main.load_ota_file, None  # un appel leverait TypeError
+        try:
+            self.assertEqual(self.scan(), "")
+        finally:
+            main.load_ota_file = saved
+        self.assertEqual(self.available(), "1.1.0")
+
+    def test_file_modified_during_read_waits_for_next_scan(self):
+        self.drop(make_package())
+        saved = main._file_state
+        calls = []
+
+        def moving(path):
+            calls.append(path)
+            return saved(path)[0], len(calls)
+
+        main._file_state = moving
+        try:
+            self.assertEqual(self.scan(), "")
+        finally:
+            main._file_state = saved
+        self.assertIsNone(self.available())
+        self.scan()
+        self.assertEqual(self.available(), "1.1.0")
+
+    def test_highest_version_wins_numerically(self):
+        for version in ["1.9.0", "1.10.0", "0.99.99"]:
+            self.drop(make_package(version), f"{version}.ota")
+        self.scan()
+        self.assertEqual(self.available(), "1.10.0")
+        self.remove("1.10.0.ota")
+        self.scan()
+        self.assertEqual(self.available(), "1.9.0")
+        self.assertEqual(main.ota_package.data, make_package("1.9.0"))
+
+    def test_same_version_for_two_boards_prefers_lilygo(self):
+        self.drop(make_package(board="esp32dev"), "z.ota")
+        self.scan()
+        self.assertEqual(main.ota_package.board, "esp32dev")
+        self.drop(make_package(board="lilygo"), "a.ota")
+        self.assertIn("deux cartes", self.scan())
+        self.assertEqual(main.ota_package.board, "lilygo")
+        self.assertEqual(self.scan(), "")
+
+    def test_other_files_links_and_folders_are_ignored(self):
+        self.drop(make_package(), "paquet.bin")
+        os.mkdir(os.path.join(self.dir, "dossier.ota"))
+        try:
+            os.symlink(os.path.join(self.dir, "paquet.bin"), os.path.join(self.dir, "lien.ota"))
+        except OSError:
+            pass  # Windows sans droit de creer des liens
+        self.assertEqual(self.scan(), "")
+        self.assertIsNone(self.available())
+
+    def test_size_and_file_count_are_bounded(self):
+        with open(os.path.join(self.dir, "enorme.ota"), "wb") as f:
+            f.truncate(main.MAX_OTA_IMAGE_SIZE + 161)
+        self.assertIn("trop grand", self.scan())
+        for i in range(main.MAX_OTA_FILES):
+            self.drop(b"", f"{i}.ota")
+        self.assertIn("les plus anciens sont ignores", self.scan())
+        self.assertEqual(len(main._ota_files), main.MAX_OTA_FILES)
+
+    def test_missing_folder_is_logged_once(self):
+        main.OTA_DIR = os.path.join(self.dir, "absent")
+        self.assertIn("absent", self.scan())
+        self.assertEqual(self.scan(), "")
+
+    def test_disappearance_cancels_the_request(self):
+        self.ready()
+        self.remove()
+        self.scan()
+        self.assertIsNone(self.requested())
+        self.assertEqual(self.result(), "1.1.0 : installation annulée, le paquet a été retiré")
+        self.assertEqual(self.state(), {"installed_version": "1.0.0", "latest_version": "1.0.0",
+                                        "in_progress": False, "update_percentage": None})
+        self.assertEqual(self.report(fw="1.0.0"), {"commands": []})
+        self.assertEqual(self.block("1.1.0", 0, 160)[0], 404)
+
+    def test_download_survives_file_being_copied_again(self):
+        data = self.ready()
+        self.drop(data[:5000])  # recopie en cours
+        self.scan()
+        self.assertEqual(self.block("1.1.0", 6000, 1000)[1], data[6000:7000])
+        self.drop(data)
+        self.scan()
+        self.assertEqual(self.requested(), "1.1.0")
+
+    def test_different_content_for_same_version_cancels_the_request(self):
+        self.ready()
+        other = make_package(image=b"autre image" * 100)
+        self.drop(other)
+        self.scan()
+        self.assertIsNone(self.requested())
+        self.assertIn("remplacé", self.result())
+        self.assertEqual(main.ota_package.data, other)
+
+    def test_higher_version_waits_for_the_end_of_the_installation(self):
+        self.ready()
+        self.drop(make_package("1.2.0"), "suivante.ota")
+        self.scan()
+        self.assertEqual((self.requested(), self.available()), ("1.1.0", "1.1.0"))
+        self.report(fw="1.1.0")
+        self.scan()
+        self.assertEqual(self.available(), "1.2.0")
+        self.assertEqual(self.state()["latest_version"], "1.2.0")
+
+
+class OtaInstallTests(OtaTestCase):
+    def test_full_update(self):
+        data = make_package()
+        self.report(fw="1.0.0")
+        self.assertEqual(self.state()["latest_version"], "1.0.0")  # aucun paquet
+        self.drop(data)
+        self.scan()
+        self.assertEqual(self.report(fw="1.0.0"), {"commands": []})  # pas encore demandee
+        self.install()
+        self.assertEqual(self.state(), {"installed_version": "1.0.0", "latest_version": "1.1.0",
+                                        "in_progress": True, "update_percentage": None})
+        self.assertEqual(self.report(fw="1.0.0"),
+                         {"commands": [], "firmware": {"version": "1.1.0", "size": len(data)}})
+
+        status, received, resp = self.block("1.1.0", 0, 160)
+        self.assertEqual((status, received), (200, data[:160]))
+        self.assertEqual(resp.getheader("Content-Type"), "application/octet-stream")
+        self.assertEqual(resp.getheader("Content-Length"), "160")
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store, no-transform")
+        self.wait_progress(0)
+        self.assertEqual(self.state()["update_percentage"], 0)
+        percents = []
+        while len(received) < len(data):
+            length = min(32768, len(data) - len(received))
+            received += self.block("1.1.0", len(received), length)[1]
+            self.wait_progress(len(received) * 100 // len(data) // 5 * 5)
+            percents.append(self.state()["update_percentage"])
+        self.assertEqual(received, data)
+        self.assertEqual(percents, [30, 60, 95, 100])
+
+        self.assertEqual(self.report(fw="1.1.0"), {"commands": []})
+        self.assertIsNone(self.requested())
+        self.assertEqual(self.result(), "1.1.0 : mise à jour réussie")
+        self.assertEqual(self.state(), {"installed_version": "1.1.0", "latest_version": "1.1.0",
+                                        "in_progress": False, "update_percentage": None})
+        self.assertEqual(self.block("1.1.0", 0, 160)[0], 404)
+
+    def wait_progress(self, percent):
+        # La progression est enregistree juste apres l'envoi des octets.
+        deadline = time.monotonic() + 3
+        while main.ota_progress != percent and time.monotonic() < deadline:
+            time.sleep(0.005)
+        with main.ota_lock:  # publication terminee
+            self.assertEqual(main.ota_progress, percent)
+
+    def test_header_read_again_does_not_reset_progress(self):
+        self.ready()
+        self.block("1.1.0", 160, 60000)
+        self.wait_progress(55)
+        self.block("1.1.0", 0, 160)
+        time.sleep(0.1)
+        self.assertEqual(main.ota_progress, 55)
+
+    def test_largest_block_is_exact(self):
+        data = self.ready()
+        self.assertEqual(self.block("1.1.0", 7, main.MAX_FIRMWARE_CHUNK)[1],
+                         data[7:7 + main.MAX_FIRMWARE_CHUNK])
+
+    def test_blocks_are_not_logged_one_by_one(self):
+        self.ready()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for offset in range(0, 2000, 100):
+                self.block("1.1.0", offset, 100)
+            self.wait_progress(0)
+        self.assertNotIn("GET /firmware", out.getvalue())
+        self.assertEqual(out.getvalue().count(" % envoyes"), 1)
+
+    def test_every_failure_code_cancels_with_a_clear_result(self):
+        for code, text in main.OTA_ERRORS.items():
+            with self.subTest(code):
+                self.ready()
+                self.assertEqual(self.report(fw="1.0.0", ota_err=f"1.1.0:{code}"), {"commands": []})
+                self.assertIsNone(self.requested())
+                self.assertEqual(self.result(), f"1.1.0 : {text}")
+                self.assertLess(len(self.result()), 255)
+                self.assertFalse(self.state()["in_progress"])
+                self.assertEqual(self.state()["latest_version"], "1.1.0")
+
+    def test_rollback_text_and_date(self):
+        self.ready()
+        self.report(fw="1.0.0", ota_err="1.1.0:rollback")
+        self.assertEqual(self.result(),
+                         "1.1.0 : la nouvelle version n'a pas fonctionné, retour à l'ancienne")
+        datetime.fromisoformat(main.get_gateway_state()["last_result_at"])
+
+    def test_failure_of_another_version_keeps_the_request(self):
+        self.ready()
+        answer = self.report(fw="1.0.0", ota_err="1.0.5:download")
+        self.assertEqual(answer["firmware"]["version"], "1.1.0")
+        self.assertEqual(self.requested(), "1.1.0")
+        self.assertTrue(self.result().startswith("1.0.5 : "))
+
+    def test_newer_version_in_service_ends_the_request(self):
+        self.ready()
+        self.assertEqual(self.report(fw="1.3.0"), {"commands": []})
+        self.assertIsNone(self.requested())
+        self.assertEqual(self.state()["latest_version"], "1.3.0")
+
+    def test_old_gateway_is_unchanged(self):
+        self.ready()
+        published = len(self.mqtt.published)
+        self.assertEqual(self.report(), {"commands": []})
+        self.assertEqual(len(self.mqtt.published), published + 2)  # batterie seulement
+        self.assertEqual(self.requested(), "1.1.0")
+
+    def test_pending_command_and_firmware_in_the_same_answer(self):
+        self.ready()
+        with main.db() as conn:
+            conn.execute("INSERT INTO pending_commands VALUES (?, 'discharge_off')", (KNOWN_ID,))
+        answer = self.report(fw="1.0.0")
+        self.assertEqual(answer["commands"], ["discharge_off"])
+        self.assertIn("firmware", answer)
+
+    def test_unchanged_report_publishes_nothing_more(self):
+        self.report(fw="1.0.0")
+        self.mqtt.published.clear()
+        self.report(fw="1.0.0")
+        self.assertIsNone(self.last(UPDATE + "/state"))
+
+    def test_unknown_error_code_is_shown_and_ends_the_request(self):
+        self.ready()
+        self.assertEqual(self.report(fw="1.0.0", ota_err="1.1.0:nouveau"), {"commands": []})
+        state = main.get_gateway_state()
+        self.assertNotIn("requested_version", state)
+        self.assertIn("nouveau", state["last_result"])
+
+    def test_invalid_fields_are_ignored_without_blocking_the_report(self):
+        cases = [("fw", v) for v in (None, 1, "", "1.0", "1.0.0 ", "1.0.0\n", "1.0.1000", "\u0661.0.0")]
+        cases += [("ota_err", v) for v in (None, [], "", "1.1.0", "1.1.0:", ":boot",
+                                           "1.1:boot", "1.1.0:boot:boot", "1.1.0:boot\n")]
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                self.assertEqual(self.report(**{field: value}), {"commands": []})
+        self.assertEqual(main.get_gateway_state(), {})
+
+    def test_refused_report_changes_nothing(self):
+        self.ready()
+        before = main.get_gateway_state()
+        fields = {"fw": "1.1.0", "ota_err": "1.1.0:boot"}
+        self.assertEqual(self.post_report(valid_report(battery_mac="00:00", **fields))[0], 404)
+        self.assertEqual(self.post_report(valid_report(soc_pct=101, **fields))[0], 400)
+        self.assertEqual(self.post_report(valid_report(**fields), key="mauvaise")[0], 401)
+        self.assertEqual(main.get_gateway_state(), before)
+
+    def test_request_survives_a_restart(self):
+        data = self.ready()
+        self.drop(make_package("1.2.0"), "suivante.ota")
+        self.forget_memory()
+        self.assertEqual(self.report(fw="1.0.0"), {"commands": []})  # paquet pas encore relu
+        self.scan()
+        self.assertEqual(self.report(fw="1.0.0")["firmware"], {"version": "1.1.0", "size": len(data)})
+        self.mqtt.published.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_connect(self.mqtt, None, {}, 0)
+        self.assertEqual(self.state()["installed_version"], "1.0.0")
+        self.assertTrue(self.state()["in_progress"])
+        self.assertIn("en attente", self.result())
+
+
+class OtaMqttTests(OtaTestCase):
+    def test_discovery(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_connect(self.mqtt, None, {}, 0)
+        update = json.loads(self.last(UPDATE + "/config"))
+        self.assertEqual(update["command_topic"], UPDATE + "/set")
+        self.assertEqual(update["state_topic"], UPDATE + "/state")
+        self.assertEqual(update["payload_install"], "INSTALL")
+        sensor = json.loads(self.last(RESULT + "/config"))
+        self.assertEqual(sensor["state_topic"], RESULT + "/state")
+        for config in (update, sensor):
+            self.assertEqual(config["availability_topic"], main.AVAILABILITY_TOPIC)
+            self.assertEqual(config["device"]["name"], "Passerelle")
+        # Versions inconnues : cles absentes, jamais null.
+        self.assertEqual(self.state(), {"in_progress": False, "update_percentage": None})
+        self.assertTrue(all(retain for t, _, retain in self.mqtt.published if "gateway_firmware" in t))
+
+    def test_retained_or_unexpected_messages_are_ignored(self):
+        self.report(fw="1.0.0")
+        self.drop(make_package())
+        self.scan()
+        self.install(retain=True)
+        for payload in (b"", b"install", b"INSTALL ", b"ON", b"\xff"):
+            self.install(payload)
+        self.assertIsNone(self.requested())
+        self.assertIsNone(self.result())
+
+    def test_impossible_installations_are_explained(self):
+        self.install()
+        self.assertEqual(self.result(), "Installation refusée : aucun paquet disponible")
+        self.drop(make_package())
+        self.scan()
+        self.install()
+        self.assertIn("version de la passerelle inconnue", self.result())
+        for fw in ("1.1.0", "1.10.0"):
+            self.report(fw=fw)
+            self.install()
+            self.assertIn("n'est pas plus récente", self.result())
+        self.assertIsNone(self.requested())
+
+    def test_second_click_keeps_the_progress(self):
+        self.ready()
+        main.ota_progress = 40
+        self.install()
+        self.assertEqual(main.ota_progress, 40)
+
+
+class FirmwareRequestTests(OtaTestCase):
+    def test_key_is_required(self):
+        self.ready()
+        for key in (None, "mauvaise-cle"):
+            self.assertEqual(self.firmware("?version=1.1.0&offset=0&length=160", key)[0], 401)
+        self.assertEqual(self.firmware("", None)[0], 401)
+
+    def test_invalid_parameters_are_rejected(self):
+        size = len(self.ready())
+        for query in [
+            "", "?", "?version=1.1.0", "?version=1.1.0&offset=0",
+            "?version=1.1.0&offset=0&length=0",
+            f"?version=1.1.0&offset=0&length={main.MAX_FIRMWARE_CHUNK + 1}",
+            "?version=1.1.0&offset=-1&length=10",
+            "?version=1.1.0&offset=%2B1&length=10",
+            "?version=1.1.0&offset=1_0&length=10",
+            "?version=1.1.0&offset=0x1&length=10",
+            "?version=1.1.0&offset=%D9%A1&length=10",
+            "?version=1.1.0&offset=&length=10",
+            "?version=1.1.0&offset=999999999&length=10",
+            "?version=1.1&offset=0&length=10",
+            "?version=1.1.0%0A&offset=0&length=10",
+            "?version=1.1.0&offset=0&offset=5&length=10",
+            "?version=1.1.0&offset=0&length=10&autre=1",
+            "?version=1.1.0&offset=0&length=10&",
+            f"?version=1.1.0&offset={size}&length=1",
+            f"?version=1.1.0&offset={size - 5}&length=6",
+        ]:
+            with self.subTest(query):
+                self.assertEqual(self.firmware(query)[0], 400)
+        self.assertEqual(self.block("1.1.0", size - 5, 5)[0], 200)
+
+    def test_only_the_requested_version_is_served(self):
+        self.report(fw="1.0.0")
+        self.drop(make_package())
+        self.scan()
+        self.assertEqual(self.block("1.1.0", 0, 160)[0], 404)  # disponible, pas demandee
+        self.install()
+        self.assertEqual(self.block("1.0.0", 0, 160)[0], 404)
+        self.assertEqual(self.block("1.1.0", 0, 160)[0], 200)
+
+    def test_other_paths_still_refuse_parameters(self):
+        for path in ("/health?a=1", "/status?a=1", "/firmware/"):
+            self.assertEqual(self.request("GET", path, headers={"X-API-Key": API_KEY})[0], 404)
 
 
 if __name__ == "__main__":

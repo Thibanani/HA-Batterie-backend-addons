@@ -9,6 +9,7 @@
  *   3. si une commande est recue : connexion BLE, ecriture de la commande,
  *      relecture du statut pour verifier, puis nouveau rapport de
  *      confirmation (Home Assistant se met a jour sans attendre le cycle suivant)
+ *   4. si le serveur demande une mise a jour : telechargement et installation (ota.h)
  *
  * Organisation du code (src/) :
  *   config.h/.cpp       reglages, reseau, serveur, liste des batteries (A PERSONNALISER)
@@ -17,7 +18,10 @@
  *   ble_battery.h/.cpp  dialogue Bluetooth avec le BMS
  *   network.h           liaison internet (transport TCP), une implementation par
  *                       transport : network_gsm.cpp (LTE-M), network_wifi.cpp (banc)
- *   report.h/.cpp       rapport HTTPS au serveur (commun a tous les transports)
+ *   report.h/.cpp       echanges HTTPS avec le serveur (communs a tous les transports)
+ *   ota.h/.cpp          mise a jour a distance : telechargement, essai, retour arriere
+ *   ota_package.h/.cpp  en-tete signe des paquets de mise a jour
+ *   version.h/.cpp      version du firmware
  *   buffered_client.h   regroupe la requete HTTP en un seul envoi
  *   main.cpp            cycle complet et mise en veille
  *
@@ -34,6 +38,7 @@
 #include "debug.h"
 #include "network.h"
 #include "report.h"
+#include "ota.h"
 #include "config.h"
 
 // Pile de la tache loop() : la negociation TLS (mbedtls) plus HTTP, et en GSM le
@@ -45,7 +50,8 @@ struct BatterySlot {
   BatteryReading reading;
   bool           needsReport;
   Cmd            pending;
-  BatterySlot() : needsReport(false), pending(Cmd::None) {}
+  bool           unconfirmed;   // commande appliquee, resultat pas encore accepte par le serveur
+  BatterySlot() : needsReport(false), pending(Cmd::None), unconfirmed(false) {}
 };
 
 // ---------------- Economie de data : rapport seulement si utile ----------------
@@ -86,7 +92,8 @@ static uint32_t heartbeatCycles() {
 }
 
 // ---------------- Cycle complet ----------------
-void runCycle() {
+// Renvoie true si au moins un rapport a ete accepte par le serveur.
+static bool runCycle() {
   const size_t count = batteryCount();
   BatterySlot slots[MAX_BATTERIES];
   g_cyclesSinceReport++;
@@ -103,34 +110,38 @@ void runCycle() {
   // Rien a envoyer : la radio reseau n'est pas allumee (energie et data).
   if (!anyValid) {
     DEBUG_PRINTLN("[CYCLE] Aucune batterie lue : reseau non active.");
-    return;
+    return false;
   }
   // Valeurs stables : rapport seulement quand le rapport de vie est du. Les
   // commandes de Home Assistant attendent donc au plus REPORT_HEARTBEAT_S.
   bool heartbeatDue = g_cyclesSinceReport >= heartbeatCycles();
-  if (!anyChange && !heartbeatDue) {
+  if (!anyChange && !heartbeatDue && !otaReportDue()) {
     DEBUG_PRINTF("[CYCLE] Valeurs stables : pas d'envoi (rapport de vie dans %u cycle(s)).\n",
                  (unsigned)(heartbeatCycles() - g_cyclesSinceReport));
-    return;
+    return false;
   }
   if (!networkConnect()) {
     DEBUG_PRINTLN("[CYCLE] Pas de reseau : rapports au prochain cycle.");
-    return;
+    return false;
   }
 
   // 2 et 3. Rapport, puis commande eventuelle, puis rapport de confirmation.
   // Toutes les batteries lues sont envoyees : la connexion TLS est deja payee.
   bool anySent = false;
+  FirmwareExchange firmware;        // joint au premier rapport accepte seulement
+  firmware.error = otaPendingError();
   for (int round = 0; round < MAX_ROUNDS; round++) {
     bool anyCommand = false;
 
     for (size_t i = 0; i < count; i++) {
       if (!slots[i].needsReport) continue;
       Cmd cmd = Cmd::None;
-      if (postReport(BATTERIES[i], slots[i].reading, cmd)) {
+      if (postReport(BATTERIES[i], slots[i].reading, cmd, anySent ? nullptr : &firmware)) {
         rememberReport(i, slots[i].reading);
+        if (!anySent) otaReportAccepted(firmware);
         anySent = true;
         slots[i].needsReport = false;
+        slots[i].unconfirmed = false;
         slots[i].pending = cmd;
         if (cmd != Cmd::None) anyCommand = true;
       }
@@ -141,10 +152,17 @@ void runCycle() {
       if (slots[i].pending == Cmd::None) continue;
       slots[i].reading = applyCommand(BATTERIES[i], slots[i].pending);
       slots[i].pending = Cmd::None;
+      slots[i].unconfirmed = true;
       slots[i].needsReport = slots[i].reading.valid;   // rapport de confirmation au tour suivant
     }
   }
   if (anySent) g_cyclesSinceReport = 0;
+
+  // 4. Mise a jour, en dernier : une commande de decharge passe toujours avant.
+  bool unconfirmed = false;
+  for (size_t i = 0; i < count; i++) unconfirmed = unconfirmed || slots[i].unconfirmed;
+  if (anySent && !unconfirmed) otaUpdate(firmware);
+  return anySent;
 }
 
 #define uS_TO_mS_FACTOR 1000ULL
@@ -182,10 +200,12 @@ void setup() {
   DEBUG_PRINTLN();
   DEBUG_PRINTLN("=== Passerelle ESP32 <-> batterie BLE <-> serveur ===");
   armCycleWatchdog();
+  otaBegin();
 
   // Apres un blocage, un plantage ou une baisse de tension, on attend le cycle
   // suivant au lieu de recommencer aussitot (pas de boucle de redemarrages).
-  if (lastResetWasAbnormal()) {
+  // Sauf a l'essai d'une nouvelle version : pas de deep sleep avant validation.
+  if (!otaOnTrial() && lastResetWasAbnormal()) {
     DEBUG_PRINTF("[CYCLE] Redemarrage anormal (raison %d) : cycle saute.\n", (int)esp_reset_reason());
     networkStop();   // le modem a pu rester allume par le cycle interrompu
     goToSleep();
@@ -198,7 +218,9 @@ void setup() {
 
 void loop() {
   DEBUG_PRINTLN("\n--- Nouveau cycle ---");
-  runCycle();
+  bool reported = runCycle();
+  if (otaOnTrial()) reportClose();         // sans deep sleep, la connexion survivrait au modem
   networkStop();
+  if (otaEndOfCycle(reported)) return;     // essai non concluant : nouveau cycle sans deep sleep
   goToSleep();
 }

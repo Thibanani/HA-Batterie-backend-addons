@@ -12,9 +12,11 @@ extern const char* GSM_APN;            // LTE-M : APN de l'operateur (Things Mob
 extern const char* GSM_SIM_PIN;        // secrets : "" si le code PIN de la SIM est desactive
 extern const char* SERVER_HOST;        // serveur HTTPS (add-on Home Assistant)
 extern const char* SERVER_PATH;
+extern const char* FIRMWARE_PATH;      // mise a jour a distance : blocs du paquet
 static const uint16_t SERVER_PORT = 443;
 extern const char* SERVER_ROOT_CA;     // certificats racines acceptes (nullptr = pas de verification)
 extern const char* API_KEY;            // identique a l'option "api_key" de l'add-on
+extern const char* OTA_PUBLIC_KEY;     // cle publique des paquets .ota ("" = mise a jour a distance desactivee)
 
 extern const BatteryConfig BATTERIES[];
 extern const size_t        BATTERY_COUNT;
@@ -70,6 +72,15 @@ static const uint32_t MODEM_BOOT_TIMEOUT_MS      = 10000;  // reponse AT apres l
 static const uint32_t NETWORK_REG_TIMEOUT_MS     = 90000;  // inscription (itinerance : parfois long)
 static const uint32_t DATA_ACTIVATION_TIMEOUT_MS = 30000;  // AT+CNACT
 static const uint32_t MODEM_POWEROFF_TIMEOUT_MS  = 8000;   // AT+CPOWD=1
+
+// ---------------- Mise a jour a distance (ota.cpp, ARCHITECTURE.md paragraphe 8) ----------------
+static const uint32_t OTA_CHUNK_SIZE         = 32768;  // octets par requete ; multiple de 4096, <= MAX_FIRMWARE_CHUNK de l'add-on
+static const uint32_t OTA_MAX_DURATION_S     = 900;    // telechargement par cycle, puis reprise au cycle suivant
+static const uint32_t OTA_MAX_SESSIONS       = 10;     // cycles de telechargement avant abandon
+static const uint32_t OTA_TRIAL_CYCLES       = 3;      // essais d'une nouvelle version avant retour arriere
+static const uint32_t OTA_TRIAL_RETRY_S      = 60;     // pause entre deux essais (sans deep sleep)
+static const uint32_t OTA_FALLBACK_SILENCE_S = 43200;  // periode probatoire : sans rapport accepte, retour arriere
+static const uint32_t OTA_PROBATION_REPORTS  = 48;     // cycles avec rapport accepte qui closent la periode probatoire
 
 static const bool     DEBUG_DUMP_FRAME       = false;  // true : affiche chaque trame recue en hexadecimal (build debug seulement)
                                                         // (utile pour valider les offsets sur la vraie batterie)

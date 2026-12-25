@@ -85,6 +85,7 @@ sequenceDiagram
 |---|---|---|---|
 | `POST` | `/report` | en-tête `X-API-Key` | Rapport d'une batterie ; réponse `{"commands": [...]}` |
 | `GET` | `/status` | en-tête `X-API-Key` | Dernier état connu de chaque batterie |
+| `GET` | `/firmware` | en-tête `X-API-Key` | Bloc du paquet de mise à jour demandé (§8) |
 | `GET` | `/health` | aucune | Vivacité (watchdog du Supervisor) |
 
 Corps d'un rapport :
@@ -129,7 +130,10 @@ flowchart TB
 
     MAIN --> BLE
     MAIN --> REP
+    OTA["ota.cpp + ota_package.cpp<br/>mise à jour à distance (§8),<br/>essai, retour arrière"]
     MAIN --> NETH
+    MAIN --> OTA
+    OTA --> REP
     REP --> BUF
     REP --> NETH
     NETH -.-> GSM
@@ -166,14 +170,20 @@ flowchart TD
     N -- ok --> P[POST /report de chaque batterie<br/>une seule connexion TLS]
     P --> K{Commande reçue ?}
     K -- oui --> A[Commande BLE + relecture] --> P
-    K -- non --> S
+    K -- non --> M{Mise à jour<br/>demandée ?}
+    M -- non --> S
+    M -- oui --> T[Téléchargement §8] -- incomplet --> S
+    T -- complet --> X([Redémarrage :<br/>nouvelle version à l'essai])
     S[networkStop : extinction du modem<br/>coupure DC3 / BLDO1] --> Z([Deep sleep 15 min])
 ```
 
 - Jusqu'à `MAX_ROUNDS = 3` tours « rapport → commande → confirmation » par cycle.
 - La durée d'un cycle est bornée par un watchdog (`MAX_CYCLE_DURATION_S` : 420 s en LTE-M,
-  180 s en WiFi). Après un redémarrage anormal, le cycle est sauté pour éviter une boucle de
+  180 s en WiFi ; pendant un téléchargement, réarmé à chaque 4 Ko écrits, dans la limite de
+  `OTA_MAX_DURATION_S` = 900 s). Après un redémarrage anormal, le cycle est sauté pour éviter une boucle de
   redémarrages qui viderait la batterie.
+- Nouvelle version à l'essai (§8.4) : jusqu'à 3 cycles sans deep sleep avant validation ou retour
+  arrière.
 - Dernières valeurs envoyées et compteur de cycles en mémoire RTC (conservée en deep sleep).
 
 ### 3.3 Lecture BLE
@@ -255,7 +265,8 @@ flowchart TB
 |---|---|
 | Options | `api_key` (masquée), `sensor_expire_after` (10800 s), `batteries` (liste `id` / `name`) |
 | Validation | tension 0-70 V, courant ±1000 A, SOC / SOH entiers 0-100, `discharge_off` booléen, corps ≤ 4 Ko |
-| Base | `battery_state` (dernier état), `pending_commands` (une commande en attente par batterie) |
+| Base | `battery_state` (dernier état), `pending_commands` (une commande en attente par batterie), `gateway_state` (version, demande et résultat de mise à jour) |
+| Paquets `.ota` | dossier de l'add-on (`OTA_DIR`, `/config`), parcouru toutes les 60 s ; le paquet retenu est gardé en mémoire |
 | Entités HA | 4 capteurs avec `state_class`, `expire_after`, `availability_topic` ; 1 interrupteur |
 | Robustesse | démarre sans broker, reconnexion MQTT, arrêt propre sur SIGTERM, watchdog sur `/health` |
 | Tests | `Battery Backend/tests/test_backend.py` (sans broker) |
@@ -271,6 +282,7 @@ flowchart TB
 | Données invalides ou malveillantes | Validation stricte côté add-on ; trames BLE filtrées côté passerelle |
 | Injection dans les sujets MQTT | Noms de batteries limités à `[a-z0-9_]` ; identifiants à `[A-Za-z0-9:_-]` |
 | Valeur MQTT inattendue | Seuls `ON` / `OFF` déclenchent une commande |
+| Faux firmware | Paquet signé (ECDSA P-256) vérifié par la passerelle avant téléchargement ; `/firmware` exige la clé API |
 | Saturation du serveur | Corps ≤ 4 Ko, 16 connexions max, timeout de 15 s, logs échappés |
 | Fuite de secrets | `include/secrets.h` hors git ; `api_key` masquée dans l'interface de l'add-on |
 | Blocage de la SIM | Code PIN jamais retenté après un refus |
@@ -311,10 +323,114 @@ Ces valeurs sont réparties entre la passerelle et l'add-on et doivent être mod
 | `MAX_VOLTAGE_V`, `MAX_CURRENT_A`, SOC / SOH ≤ 100 | `LIMITS` (`main.py`) | Identiques |
 | `SERVER_HOST`, `SERVER_PATH` | URL publique de l'add-on via Cloudflare | Cohérentes |
 | `root_ca.h` | autorité du certificat Cloudflare | La racine de la chaîne présentée doit y figurer |
+| `ota_package.h` (en-tête), `tools/paquet_ota.py` | lecture du paquet (`main.py`) | Même format (§8.1) |
+| `OTA_CHUNK_SIZE` (32 Ko) | `MAX_FIRMWARE_CHUNK` (64 Ko) | Inférieur ou égal |
+| `SECRET_OTA_PUBLIC_KEY` (`include/secrets.h`) | — | Clé publique de la clé privée qui signe les paquets |
 
 ---
 
-## 8. Arborescence
+## 8. Mise à jour à distance de la passerelle
+
+Nouveau firmware livré par la liaison LTE-M, sans se déplacer au bateau. Toujours à l'initiative
+de l'utilisateur, et toujours réversible : l'ancienne version reste dans l'autre emplacement de
+la mémoire flash.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Utilisateur
+    participant HA as Home Assistant
+    participant AD as Add-on
+    participant GW as Passerelle
+    U->>U: compile puis signe (tools/paquet_ota.py) : passerelle-1.1.0.ota
+    U->>AD: dépose le fichier dans le dossier de l'add-on
+    AD->>HA: entité « Mise à jour » : 1.1.0 disponible
+    U->>HA: Installer
+    HA->>AD: MQTT set = INSTALL
+    GW->>AD: POST /report {..., "fw": "1.0.0"}
+    AD-->>GW: {"commands": [], "firmware": {"version": "1.1.0", "size": 737056}}
+    Note over GW: commandes de décharge traitées d'abord
+    GW->>AD: GET /firmware (en-tête de 160 octets)
+    GW->>GW: signature vérifiée AVANT de télécharger le reste
+    loop blocs de 32 Ko, reprise au cycle suivant si la liaison coupe
+        GW->>AD: GET /firmware?version=1.1.0&offset=N&length=L
+    end
+    GW->>GW: SHA-256 relu depuis la flash, puis redémarrage
+    alt batterie lue ET rapport accepté
+        GW->>AD: POST /report {..., "fw": "1.1.0"}
+        GW->>GW: version validée
+    else plantage ou 3 essais sans succès
+        GW->>GW: retour à l'ancienne version
+        GW->>AD: POST /report {..., "fw": "1.0.0", "ota_err": "1.1.0:rollback"}
+    end
+    AD->>HA: version installée et résultat
+```
+
+### 8.1 Paquet `.ota`
+
+En-tête de 160 octets, entiers petit-boutistes, suivi de l'image `firmware.bin` :
+
+| Offset | Taille | Contenu |
+|---|---|---|
+| 0 | 8 | `HABGWOTA` |
+| 8 | 4 | version du format (u32) = 1 |
+| 12 | 4 | taille de l'image en octets (u32) |
+| 16 | 32 | version `X.Y.Z` (ASCII, complétée par des octets nuls) ; X, Y, Z de 0 à 999 |
+| 48 | 16 | carte `lilygo` ou `esp32dev` (ASCII, complétée par des octets nuls) |
+| 64 | 32 | SHA-256 de l'image |
+| 96 | 64 | signature ECDSA P-256 (r puis s, 32 octets chacun, gros-boutistes) du SHA-256 des octets 0 à 95 |
+
+La clé privée ne quitte pas le PC de l'utilisateur ; la clé publique est compilée dans la
+passerelle (`SECRET_OTA_PUBLIC_KEY`, `include/secrets.h`). Sans clé publique, la mise à jour à
+distance est désactivée. L'add-on ne vérifie pas la signature (pas de cryptographie dans la
+bibliothèque standard) : c'est la passerelle qui décide.
+
+### 8.2 Échanges HTTP
+
+- `POST /report`, champs facultatifs, envoyés dans le premier rapport accepté du cycle seulement :
+  - `fw` : version en service, `X.Y.Z` ;
+  - `ota_err` : `<version>:<code>`, dernier échec, répété jusqu'à ce qu'un rapport soit accepté.
+    Codes : `no_key`, `header`, `signature`, `board`, `version`, `space`, `flash`, `download`,
+    `hash`, `boot`, `rollback`.
+  - Un champ mal formé est ignoré et journalisé, jamais refusé : un refus bloquerait les mesures
+    et les commandes de décharge.
+- Réponse : `"firmware": {"version", "size"}` (taille du paquet, en-tête compris) seulement si le
+  rapport contient `fw`, si une installation est demandée et si `fw` est inférieure à la version
+  demandée. Un `ota_err` pour la version demandée annule la demande ; `fw` égale ou supérieure la
+  termine. Pendant un téléchargement, une réponse sans `firmware` vaut annulation.
+- `GET /firmware?version=X.Y.Z&offset=N&length=L` (clé `X-API-Key`) : réponse 200 de `L` octets
+  exactement (`Content-Length`, `application/octet-stream`, `Cache-Control: no-store, no-transform`).
+  `L` de 1 à 65536 ; 400 si paramètres invalides ou hors du paquet ; 404 si cette version n'est
+  pas demandée. Des paramètres plutôt que l'en-tête `Range` : comportement identique à travers
+  un proxy.
+
+### 8.3 Sujets MQTT
+
+`homeassistant/update/gateway_firmware/{config,state,set}` : entité « Mise à jour » native de
+Home Assistant (`installed_version`, `latest_version`, `in_progress`, `update_percentage`) ;
+seule la valeur exacte `INSTALL`, non retenue, déclenche une installation.
+`homeassistant/sensor/gateway_firmware_result/{config,state}` : dernier résultat, en clair.
+
+### 8.4 Sûreté
+
+- Jamais d'installation automatique ; la version doit être strictement supérieure à celle en
+  service (un ancien paquet signé ne peut pas être rejoué).
+- La mise à jour commence après les rapports et les commandes de décharge du cycle.
+- Version à l'essai : jamais de deep sleep avant validation, car le bootloader ne vérifie pas
+  l'état de l'image au réveil d'un deep sleep. Après 3 essais sans succès, retour arrière.
+- Version validée puis muette : pendant la période probatoire (48 premiers rapports acceptés),
+  12 h sans aucun rapport accepté provoquent aussi un retour à l'ancienne version, une seule fois
+  (même si la cause est extérieure : réseau, serveur ou batterie injoignable).
+- Si l'ancienne image est inutilisable, la nouvelle est gardée malgré un essai raté.
+- Pendant une installation, l'add-on garde le paquet demandé même si une version plus haute est
+  déposée ; retirer ou remplacer le paquet annule la demande.
+- État de la passerelle en NVS (espace `ota`), relu par l'ancienne version après un retour
+  arrière : ne pas changer le sens des clés existantes.
+- Le paquet contient la clé API : ne jamais le versionner ni le publier.
+
+---
+
+## 9. Arborescence
 
 ```
 HA-Batterie-backend-addons/
@@ -325,7 +441,7 @@ HA-Batterie-backend-addons/
 ├── Battery Backend/           # add-on (config.yaml, Dockerfile, run.sh, main.py, tests/, CHANGELOG.md)
 └── Embedded/
     ├── bms_protocol.h         # protocole BMS partagé
-    ├── esp32_gateway/         # passerelle PlatformIO (platformio.ini, include/, src/)
+    ├── esp32_gateway/         # passerelle PlatformIO (platformio.ini, include/, src/, tools/ : signature, tests/)
     ├── esp32_battery_simulator/   # faux BMS BLE (Arduino IDE)
     └── test_http_report_mock/     # test HTTP en WiFi (Arduino IDE)
 ```

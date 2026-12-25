@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.2.0
+
+### Mise à jour à distance de la passerelle
+- L'add-on détecte les paquets `.ota` déposés dans son dossier et propose la version la plus
+  haute dans Home Assistant : appareil « Passerelle », entité « Mise à jour » (version en
+  service, version disponible, progression) et capteur « Résultat de la mise à jour ».
+- Rien n'est installé sans une demande dans Home Assistant. La passerelle vérifie la signature
+  du paquet et revient seule à l'ancienne version si la nouvelle ne fonctionne pas.
+- `POST /report` accepte les champs facultatifs `fw` et `ota_err` ; nouveau `GET /firmware`
+  (en-tête `X-API-Key`), qui ne sert que la version demandée. Une passerelle ancienne continue
+  de fonctionner sans changement.
+
+### Installer un nouveau firmware
+1. Une seule fois : installer par câble un firmware de passerelle qui sait se mettre à jour à
+   distance, avec sa clé publique. Son premier rapport affiche la version en service.
+2. Créer le paquet signé sur le PC (`tools/paquet_ota.py` de la passerelle).
+3. Le copier dans le dossier de l'add-on, `/addon_configs/<identifiant>_battery_backend/`,
+   avec l'add-on Samba (partage `addon_configs`) ou File editor. Il est détecté en une minute ;
+   un paquet refusé est expliqué dans le journal de l'add-on.
+4. Dans Home Assistant, ouvrir l'entité « Mise à jour » et choisir « Installer ». La passerelle
+   commence à son prochain rapport (jusqu'à 1 h) et peut avoir besoin de plusieurs réveils.
+5. Pour annuler tant que ce n'est pas terminé : retirer le fichier du dossier.
+
+**Le paquet contient la clé API** : ne jamais le publier ni l'envoyer à quelqu'un, et le retirer
+du dossier une fois la mise à jour réussie (les sauvegardes de l'add-on le contiennent aussi).
+
 ## 1.1.2
 
 - Chaque message du journal commence par la date et l'heure locale de Home Assistant,

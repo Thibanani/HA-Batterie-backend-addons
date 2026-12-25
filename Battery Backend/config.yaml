@@ -1,6 +1,6 @@
 name: "Battery Backend"
 description: "Recoit les rapports de l'ESP32 et publie les batteries dans Home Assistant via MQTT"
-version: "1.1.2"
+version: "1.2.0"
 slug: "battery_backend"
 init: false
 arch:
@@ -9,6 +9,11 @@ arch:
 startup: application
 watchdog: "http://[HOST]:[PORT:8000]/health"
 boot: auto
+# Dossier de l'add-on (/addon_configs/<identifiant>_battery_backend), monte sur /config :
+# l'utilisateur y depose les mises a jour de la passerelle (*.ota).
+map:
+  - type: addon_config
+    read_only: true
 ports:
   8000/tcp: 8000
 options:

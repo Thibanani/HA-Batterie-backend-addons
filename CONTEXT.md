@@ -43,7 +43,7 @@ confirmation. Latence = durée du cycle de veille.
 ```
 HA-Batterie-backend-addons/
 ├── repository.yaml                  # déclaration du dépôt d'add-ons HA
-├── Battery Backend/                 # add-on Home Assistant (version 1.1.2)
+├── Battery Backend/                 # add-on Home Assistant (version 1.2.0)
 │   ├── config.yaml                  # options api_key / sensor_expire_after / batteries, watchdog
 │   ├── build.yaml                   # images de base python 3.12 alpine (aarch64, amd64)
 │   ├── Dockerfile / run.sh          # run.sh exporte API_KEY, SENSOR_EXPIRE_AFTER, MQTT_*, DB_PATH
@@ -154,7 +154,7 @@ HA-Batterie-backend-addons/
     `-DGSM_DUMP_AT_COMMANDS` affiche tout le dialogue AT.
 - Délais : HTTP (TCP + TLS + réponse) 20 s en LTE-M, 10 s en WiFi ; connexion WiFi 15 s ;
   réponse serveur lue seulement si ≤ 512 octets.
-- Watchdog : cycle borné à `MAX_CYCLE_DURATION_S` (420 s en LTE-M, 180 s en WiFi) ; après un
+- Watchdog : cycle borné à `MAX_CYCLE_DURATION_S` (420 s en LTE-M, 180 s en WiFi ; réarmé pendant un téléchargement, §3.4) ; après un
   redémarrage anormal (watchdog, panic, brownout), le modem est éteint, le cycle sauté et la
   carte se rendort.
 - Réassemblage des notifications : buffer 256 o protégé par `portMUX`, trame complète
@@ -164,7 +164,15 @@ HA-Batterie-backend-addons/
 - `BATTERIES[]` : `{adresse BLE, type d'adresse, reportId}` ; `reportId` = `id` d'une batterie
   de l'option `batteries` de l'add-on.
 
-### 3.4 Simulateur (`Embedded/esp32_battery_simulator`)
+### 3.4 Mise à jour à distance
+- Décrite dans `ARCHITECTURE.md` §8. Passerelle : `ota.cpp`, `ota_package.cpp`, `tools/paquet_ota.py` ;
+  add-on 1.2.0 : dossier de paquets, `GET /firmware`, entité « Mise à jour » dans Home Assistant.
+- Première installation par USB obligatoire, avec `SECRET_OTA_PUBLIC_KEY` rempli.
+- L'ESP32 du banc (`esp32dev-*`) utilise maintenant `min_spiffs.csv` (deux emplacements) : le mécanisme
+  complet se teste en WiFi, sans consommer de data. À reflasher par USB une fois.
+- Logique vérifiée sur émulateur seulement ; **jamais testée sur une carte réelle** ni en LTE-M.
+
+### 3.5 Simulateur (`Embedded/esp32_battery_simulator`)
 - Second ESP32 en périphérique BLE "LT-SIM01", même GATT, trame découpée en notifications de 20 o.
 - Console série 115200 : `soc <n>`, `discharge on|off`, `status`, `help`.
 - Affiche son adresse BLE au démarrage (à recopier dans `BATTERIES[]` de la passerelle).

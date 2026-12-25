@@ -74,6 +74,14 @@ de `.pio/libdeps/.../NimBLE-Arduino/...` sont trop longs et la compilation écho
 « No such file or directory » sur des includes internes. Compiler avec un dossier de travail court :
 `PLATFORMIO_WORKSPACE_DIR="C:/pio_gw" pio run`.
 
+Mise à jour à distance (`ARCHITECTURE.md` §8) : incrémenter `FIRMWARE_VERSION` (`src/version.h`) à
+chaque firmware livré, compiler `lilygo-release`, puis signer le paquet (`pip install cryptography`) :
+```bash
+python tools/paquet_ota.py cle        # une seule fois : clé privée + ligne à mettre dans secrets.h
+python tools/paquet_ota.py signer .pio/build/lilygo-release/firmware.bin
+python3 tests/test_ota_package.py -v  # tests sur PC (Linux : g++, libmbedtls-dev, cryptography)
+```
+
 ### Simulateur et mock
 Encore des sketches Arduino IDE (`.ino`) ; ils incluent `"../bms_protocol.h"`.
 
@@ -85,7 +93,8 @@ Encore des sketches Arduino IDE (`.ino`) ; ils incluent `"../bms_protocol.h"`.
   seulement avec `-DDEBUG_ENABLE` (envs `*-debug`) ; en release, leurs arguments ne sont pas évalués.
   Le code qui ne sert qu'au debug (ex. `dumpHex`) se met entre `#ifdef DEBUG_ENABLE`.
 - Chaînes de trace en ASCII sans accents (moniteur série).
-- Éviter l'allocation dynamique dans les chemins chauds ; buffers fixes, `StaticJsonDocument<256>`.
+- Éviter l'allocation dynamique dans les chemins chauds ; buffers fixes, `StaticJsonDocument<256>`
+  (384 pour la réponse du serveur, qui peut annoncer une mise à jour).
 - **NimBLE-Arduino 2.x** obligatoire (API différente de 1.4 : `subscribe()`, callbacks avec `NimBLEConnInfo&`…).
 - **ArduinoJson 6.x** (le code utilise `StaticJsonDocument`, déprécié en v7).
 - `Embedded/bms_protocol.h` est partagé : la passerelle le trouve via `-I ..` (platformio.ini),
@@ -105,6 +114,9 @@ Encore des sketches Arduino IDE (`.ino`) ; ils incluent `"../bms_protocol.h"`.
   `network_wifi.cpp` (banc, envs esp32dev-*), un seul compilé (`-DNETWORK_GSM` / `-DNETWORK_WIFI`).
   Le HTTPS est commun (`report.cpp`) : le TLS reste fait par l'ESP32 (SSLClient + `root_ca.h`),
   jamais par le modem.
+- Mise à jour à distance : jamais de deep sleep tant qu'une version est à l'essai (le bootloader ne
+  reviendrait pas en arrière) ; validation seulement après un rapport accepté ; ne pas changer le
+  sens des clés NVS `ota`. Le paquet `.ota` contient la clé API : ne jamais le versionner.
 - LTE-M : chaque `write()` coûte un échange AT et des octets facturés → regrouper les écritures
   (`BufferedClient`). Ne pas utiliser `gprsConnect()` de TinyGSM pour le SIM7080 (voir
   `network_gsm.cpp`). Toute attente modem est bornée (`config.h`) et couverte par le watchdog.
