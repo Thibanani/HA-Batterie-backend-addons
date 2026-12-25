@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.0
+
+- Les contrôles réussis du watchdog de Home Assistant (`GET /health`, toutes les 2 minutes) ne
+  remplissent plus le journal. La page de l'add-on propose « Journaliser les contrôles du
+  watchdog » pour les afficher (désactivé par défaut, effet immédiat). Les échecs restent journalisés.
+
 ## 1.3.0
 
 - Nouvelle page de l'add-on (bouton « Ouvrir l'interface web », ou menu de gauche en activant

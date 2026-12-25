@@ -103,6 +103,8 @@ class BackendTestCase(unittest.TestCase):
             conn.execute("DELETE FROM pending_commands")
             conn.execute("DELETE FROM battery_state")
             conn.execute("DELETE FROM gateway_state")
+            conn.execute("DELETE FROM settings")
+        main.load_log_watchdog()
 
     def request(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -1004,7 +1006,7 @@ class PageTests(OtaTestCase):
     def test_page_is_not_on_the_public_port(self):
         self.assertEqual(self.request("GET", "/")[0], 404)
         self.assertEqual(self.request("GET", "/state")[0], 404)
-        for path in ("/package", "/install", "/cancel", "/delete"):
+        for path in ("/package", "/install", "/cancel", "/delete", "/log-watchdog/on"):
             self.assertEqual(self.request("POST", path, headers={"X-API-Key": API_KEY})[0], 404)
 
     def test_action_without_the_page_header_is_refused(self):
@@ -1080,6 +1082,41 @@ class PageTests(OtaTestCase):
         status, state = self.page("POST", "/delete")
         self.assertEqual((status, state["package"], os.listdir(self.dir)), (200, None, []))
         self.assertEqual(self.page("POST", "/delete")[0], 409)
+
+    def health_log(self, path="/health"):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.request("GET", path)
+        return out.getvalue()
+
+    def test_watchdog_checks_are_logged_on_demand(self):
+        self.addCleanup(setattr, main, "SUPERVISOR_IP", main.SUPERVISOR_IP)
+        main.SUPERVISOR_IP = "127.0.0.1"
+        self.assertIs(self.page("GET", "/state")[1]["log_watchdog"], False)
+        self.assertEqual(self.health_log(), "")
+        status, state = self.page("POST", "/log-watchdog/on")
+        self.assertEqual((status, state["log_watchdog"]), (200, True))
+        self.assertIn('"GET /health HTTP/1.1" 200', self.health_log())
+        main.log_watchdog = False
+        main.init_db()   # redemarrage de l'add-on : le reglage est conserve
+        self.assertTrue(main.log_watchdog)
+        self.assertIs(self.page("POST", "/log-watchdog/off")[1]["log_watchdog"], False)
+        self.assertEqual(self.health_log(), "")
+
+    def test_other_requests_are_always_logged(self):
+        self.assertIn("/health", self.health_log())   # ne vient pas du Supervisor
+        self.addCleanup(setattr, main, "SUPERVISOR_IP", main.SUPERVISOR_IP)
+        main.SUPERVISOR_IP = "127.0.0.1"
+        self.assertIn("404", self.health_log("/inexistant"))
+        self.addCleanup(setattr, main.Handler, "_handle_get", main.Handler._handle_get)
+
+        def failure(handler):
+            raise main.HttpError(500, "panne")
+        main.Handler._handle_get = failure
+        self.assertIn('"GET /health HTTP/1.1" 500', self.health_log())
+
+    def test_log_setting_needs_the_page_header(self):
+        self.assertEqual(self.page("POST", "/log-watchdog/on", headers={})[0], 403)
+        self.assertFalse(main.log_watchdog)
 
 
 if __name__ == "__main__":

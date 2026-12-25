@@ -265,7 +265,7 @@ flowchart TB
 |---|---|
 | Options | `api_key` (masquée), `sensor_expire_after` (10800 s), `batteries` (liste `id` / `name`) |
 | Validation | tension 0-70 V, courant ±1000 A, SOC / SOH entiers 0-100, `discharge_off` booléen, corps ≤ 4 Ko |
-| Base | `battery_state` (dernier état), `pending_commands` (une commande en attente par batterie), `gateway_state` (version, demande et résultat de mise à jour) |
+| Base | `battery_state` (dernier état), `pending_commands` (une commande en attente par batterie), `gateway_state` (version, demande et résultat de mise à jour), `settings` (réglages de la page) |
 | Paquets `.ota` | dossier de l'add-on (`OTA_DIR`, `/config`), parcouru toutes les 60 s ; le paquet retenu est gardé en mémoire |
 | Entités HA | 4 capteurs avec `state_class`, `expire_after`, `availability_topic` ; 1 interrupteur |
 | Robustesse | démarre sans broker, reconnexion MQTT, arrêt propre sur SIGTERM, watchdog sur `/health` |
@@ -418,6 +418,7 @@ suppression. Serveur distinct du port 8000, qui est public via Cloudflare : la p
 Seul le proxy de Home Assistant (172.30.32.2) est accepté, et chaque action exige l'en-tête
 `X-Requested-With: battery-backend` (requêtes forgées par un autre site). Pas de dépôt ni de
 suppression pendant une installation : l'annuler d'abord.
+La page règle aussi la journalisation des contrôles réussis du watchdog (désactivée par défaut).
 
 ### 8.5 Sûreté
 

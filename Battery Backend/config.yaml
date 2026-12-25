@@ -1,6 +1,6 @@
 name: "Battery Backend"
 description: "Recoit les rapports de l'ESP32 et publie les batteries dans Home Assistant via MQTT"
-version: "1.3.0"
+version: "1.4.0"
 slug: "battery_backend"
 init: false
 arch:

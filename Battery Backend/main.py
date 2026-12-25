@@ -58,6 +58,7 @@ MQTT_USERNAME = os.environ.get("MQTT_USERNAME") or None
 MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD") or None
 DB_PATH = os.environ.get("DB_PATH", "/data/batteries.db")
 DISCOVERY_PREFIX = "homeassistant"
+SUPERVISOR_IP = "172.30.32.2"   # adresse fixe : watchdog et page de l'add-on (ingress)
 
 
 # Sans rapport pendant ce delai (s), les capteurs passent "indisponible" dans HA
@@ -173,6 +174,34 @@ def init_db():
                 key TEXT PRIMARY KEY, value TEXT NOT NULL
             )"""
         )
+        # Reglages modifies depuis la page de l'add-on : log_watchdog.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+            )"""
+        )
+    load_log_watchdog()
+
+
+# Journaliser aussi les controles reussis du watchdog. Garde en memoire : lu a chaque requete.
+log_watchdog = False
+
+
+def load_log_watchdog():
+    global log_watchdog
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'log_watchdog'").fetchone()
+    log_watchdog = row is not None and row[0] == "1"
+
+
+def set_log_watchdog(enabled: bool):
+    global log_watchdog
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('log_watchdog', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("1" if enabled else "0",))
+        log_watchdog = enabled
+    log(f"Journal des controles du watchdog {'active' if enabled else 'desactive'} depuis la page")
 
 
 # ---------------- MQTT (paho-mqtt 1.6.x, API "v1") ----------------
@@ -679,6 +708,7 @@ def get_page_state() -> dict:
             "installed": installed, "requested": requested, "package": package,
             "progress": ota_progress if requested else None, "last_report": last_report,
             "last_result": state.get("last_result"), "last_result_at": state.get("last_result_at"),
+            "log_watchdog": log_watchdog,
         }
 
 
@@ -1068,8 +1098,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         # Firmware : la progression est journalisee a la place de chaque bloc.
-        if not self.streaming:
-            super().log_request(code, size)
+        if self.streaming:
+            return
+        # Controle reussi du Supervisor, toutes les 2 min : masque par defaut. Un echec,
+        # ou un appel a /health venu d'ailleurs, reste toujours journalise.
+        if (not log_watchdog and code == 200 and self.path == "/health"
+                and self.client_address[0] == SUPERVISOR_IP):
+            return
+        super().log_request(code, size)
 
     def log_message(self, fmt, *args):
         log(f"{self.address_string()} - {fmt % args}")
@@ -1078,9 +1114,13 @@ class Handler(BaseHTTPRequestHandler):
 # Page de l'add-on (ingress) : Home Assistant authentifie l'utilisateur puis relaie ses
 # requetes depuis PAGE_PEER. Serveur separe du port 8000, qui est public via Cloudflare.
 PAGE_PORT = 8099                            # = ingress_port de config.yaml
-PAGE_PEER = os.environ.get("PAGE_PEER") or "172.30.32.2"
+PAGE_PEER = os.environ.get("PAGE_PEER") or SUPERVISOR_IP
 PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
-PAGE_ACTIONS = {"/install": request_install, "/cancel": cancel_install, "/delete": delete_package}
+PAGE_ACTIONS = {
+    "/install": request_install, "/cancel": cancel_install, "/delete": delete_package,
+    "/log-watchdog/on": lambda: set_log_watchdog(True),
+    "/log-watchdog/off": lambda: set_log_watchdog(False),
+}
 
 
 class PageHandler(Handler):
