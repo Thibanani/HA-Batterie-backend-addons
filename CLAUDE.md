@@ -82,6 +82,8 @@ python tools/paquet_ota.py signer .pio/build/lilygo-release/firmware.bin
 python3 tests/test_ota_package.py -v  # tests sur PC (Linux : g++, libmbedtls-dev, cryptography)
 ```
 
+Test sur PC du décodage MPPT : commande en tête de `tests/mppt_check.cpp`.
+
 ### Simulateur et mock
 Encore des sketches Arduino IDE (`.ino`) ; ils incluent `"../bms_protocol.h"`.
 
