@@ -16,6 +16,10 @@
   #define SECRET_OTA_PUBLIC_KEY ""
 #endif
 
+#ifndef SECRET_MPPT_PIN              // secrets.h anterieur au MPPT
+  #define SECRET_MPPT_PIN 0
+#endif
+
 // ---------------- A CONFIGURER ----------------
 const char* WIFI_SSID     = SECRET_WIFI_SSID;
 const char* WIFI_PASSWORD = SECRET_WIFI_PASSWORD;
@@ -24,11 +28,17 @@ const char* GSM_SIM_PIN   = SECRET_SIM_PIN;
 const char* SERVER_HOST   = "batteries.thibaultbansha.ovh";
 const char* SERVER_PATH   = "/report";
 const char* FIRMWARE_PATH = "/firmware";
+const char* MPPT_PATH     = "/mppt";
 // Racines de confiance du serveur (src/root_ca.h). nullptr = aucune verification :
 // n'importe qui sur le chemin reseau pourrait lire la cle API et forger des commandes.
 const char* SERVER_ROOT_CA = ROOT_CA_BUNDLE;
 const char* API_KEY       = SECRET_API_KEY;
 const char* OTA_PUBLIC_KEY = SECRET_OTA_PUBLIC_KEY;
+
+// Adresse Bluetooth du MPPT Victron. Vide : la passerelle ne se connecte a rien, mais
+// envoie a Home Assistant le nom et l'adresse des appareils Victron qu'elle entend.
+const char* MPPT_BLE_ADDRESS = "";
+const uint32_t MPPT_PIN      = SECRET_MPPT_PIN;
 
 const BatteryConfig BATTERIES[] = {
   { "AA:BB:CC:DD:EE:01", BLE_ADDR_PUBLIC, "AA:BB:CC:DD:EE:FF" },   // -> "Batterie 1" (remplace par l'adresse du simulateur)

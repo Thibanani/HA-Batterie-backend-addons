@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.0
+
+- MPPT Victron SmartSolar, lu en Bluetooth par la passerelle (firmware 1.0.1 ou plus) : nouvel appareil
+  « MPPT Victron » avec tension, courant et puissance solaires, tension et courant batterie, phase de charge.
+- Interrupteur « Chargeur » : arrête ou relance la charge solaire au prochain rapport de la passerelle.
+  L'arrêt reste mémorisé dans le MPPT : penser à le relancer.
+- Capteur « Liaison » : dit pourquoi le MPPT n'est pas lu, et liste les appareils Victron à portée.
+- Nouveau `POST /mppt` (en-tête `X-API-Key`). L'appareil n'apparaît qu'après le premier rapport du MPPT.
+
 ## 1.4.0
 
 - Les contrôles réussis du watchdog de Home Assistant (`GET /health`, toutes les 2 minutes) ne

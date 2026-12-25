@@ -372,6 +372,97 @@ class MqttCallbackTests(BackendTestCase):
         self.assertEqual(len(configs), 5 * len(main.BATTERIES) + 2)
 
 
+class MpptTests(BackendTestCase):
+    SENSOR = "homeassistant/sensor/victron_mppt"
+    SWITCH = "homeassistant/switch/victron_mppt_charger"
+    READING = {"charger_off": False, "state": 3, "panel_v": 20.0, "panel_w": 100.0,
+               "battery_v": 13.4, "battery_a": 7.3}
+
+    def post_mppt(self, report, key=API_KEY):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.request("POST", "/mppt", report, {"X-API-Key": key})[:2]
+
+    def last(self, topic):
+        return [p for t, p, _ in self.mqtt.published if t == topic][-1]
+
+    def switch(self, payload, retain=False):
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_message(self.mqtt, None, FakeMessage(self.SWITCH + "/set", payload, retain))
+
+    def test_reading_is_published(self):
+        self.assertEqual(self.post_mppt(self.READING), (200, {"commands": []}))
+        self.assertEqual(json.loads(self.last(self.SENSOR + "/state")), {
+            "panel_v": 20.0, "panel_w": 100.0, "panel_a": 5.0,
+            "battery_v": 13.4, "battery_a": 7.3, "state": "Bulk"})
+        self.assertEqual(self.last(self.SWITCH + "/state"), "ON")
+        self.assertEqual(self.last(self.SENSOR + "_link/state"), "OK")
+
+    def test_night_and_missing_values(self):
+        self.post_mppt({**self.READING, "panel_v": 0.4, "panel_w": 0, "state": 99})
+        state = json.loads(self.last(self.SENSOR + "/state"))
+        self.assertEqual((state["panel_a"], state["state"]), (0.0, "Inconnue (99)"))
+        self.assertEqual(self.post_mppt({"charger_off": True, "panel_w": None})[0], 200)
+        self.assertIsNone(json.loads(self.last(self.SENSOR + "/state"))["panel_a"])
+        self.assertEqual(self.last(self.SWITCH + "/state"), "OFF")
+
+    def test_entities_are_created_once_then_at_each_connection(self):
+        def configs():
+            return [t for t, _, _ in self.mqtt.published if "victron" in t and t.endswith("/config")]
+        self.post_mppt(self.READING)
+        self.post_mppt(self.READING)
+        self.assertEqual((len(configs()), self.mqtt.subscribed), (8, [self.SWITCH + "/set"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_connect(self.mqtt, None, {}, 0)
+        self.assertEqual(len(configs()), 16)
+
+    def test_command_is_repeated_until_the_state_is_read_back(self):
+        self.switch(b"OFF")
+        self.assertEqual(self.post_report(valid_report())[1], {"commands": []})
+        self.assertEqual(self.post_mppt({"error": "connect"}), (200, {"commands": []}))
+        off = {**self.READING, "charger_off": True}
+        self.assertEqual(self.post_mppt(self.READING)[1], {"commands": ["charger_off"]})
+        self.assertEqual(self.post_mppt(self.READING)[1], {"commands": ["charger_off"]})
+        self.assertEqual(self.post_mppt(off)[1], {"commands": []})
+        self.assertEqual(self.post_mppt(self.READING)[1], {"commands": []})
+        self.switch(b"ON")
+        self.assertEqual(self.post_mppt(off)[1], {"commands": ["charger_on"]})
+        self.assertEqual(self.post_mppt({**off, "error": "unchanged"})[1], {"commands": []})
+        self.assertEqual(self.post_mppt(off)[1], {"commands": []})
+
+    def test_retained_or_unexpected_commands_are_ignored(self):
+        self.switch(b"OFF", retain=True)
+        self.switch(b"off")
+        self.assertEqual(self.post_mppt(self.READING)[1], {"commands": []})
+
+    def test_errors_are_explained(self):
+        seen = "SmartSolar HQ1 c0:00:00:00:00:01 -60 dBm"
+        self.post_mppt({"error": "not_configured", "seen": seen})
+        link = self.last(self.SENSOR + "_link/state")
+        self.assertIn("Adresse du MPPT", link)
+        self.assertIn(seen, link)
+        self.assertNotIn(self.SENSOR + "/state", [t for t, _, _ in self.mqtt.published])
+
+    def test_absurd_value_is_dropped_without_blocking_the_command(self):
+        self.switch(b"OFF")
+        report = {**self.READING, "panel_v": 500, "state": 3.5, "battery_a": True}
+        self.assertEqual(self.post_mppt(report)[1], {"commands": ["charger_off"]})
+        state = json.loads(self.last(self.SENSOR + "/state"))
+        self.assertEqual([state[k] for k in ("panel_v", "panel_a", "battery_a", "state")], [None] * 4)
+        self.assertEqual(state["battery_v"], 13.4)
+
+    def test_every_gateway_error_has_a_text(self):
+        source = (Path(__file__).resolve().parents[2] / "Embedded/esp32_gateway/src/mppt.h").read_text()
+        codes = re.search(r"de l'add-on\) :(.*?)\.\n", source, re.S).group(1)
+        self.assertEqual(set(re.findall(r"[a-z_]+", codes)), set(main.MPPT_ERRORS))
+
+    def test_invalid_reports_are_refused(self):
+        for report in [{}, [], {"charger_off": 1}, {"error": "X" * 30}, {"error": "a", "seen": "\n"}]:
+            with self.subTest(report=report):
+                self.assertEqual(self.post_mppt(report)[0], 400)
+        self.assertEqual(self.post_mppt(self.READING, key="fausse")[0], 401)
+        self.assertEqual(self.mqtt.published, [])
+
+
 class HomeAssistantEntityTests(BackendTestCase):
     def discovery(self, slug):
         main.publish_discovery(self.mqtt, slug)

@@ -24,3 +24,7 @@
 // Mise a jour a distance : cle publique qui verifie les paquets .ota ("" = desactivee).
 // Ligne complete affichee par : python tools/paquet_ota.py cle
 #define SECRET_OTA_PUBLIC_KEY ""
+
+// MPPT Victron : code PIN Bluetooth demande par VictronConnect. Ecrire le nombre SANS
+// zero au debut : 012345 s'ecrit 12345, et 000000 s'ecrit 0.
+#define SECRET_MPPT_PIN 0

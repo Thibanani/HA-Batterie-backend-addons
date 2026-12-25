@@ -18,6 +18,10 @@ extern const char* SERVER_ROOT_CA;     // certificats racines acceptes (nullptr 
 extern const char* API_KEY;            // identique a l'option "api_key" de l'add-on
 extern const char* OTA_PUBLIC_KEY;     // cle publique des paquets .ota ("" = mise a jour a distance desactivee)
 
+extern const char* MPPT_PATH;          // rapports du MPPT
+extern const char* MPPT_BLE_ADDRESS;   // MPPT Victron ; "" = pas encore connu (voir config.cpp)
+extern const uint32_t MPPT_PIN;        // secrets : code PIN Bluetooth du MPPT
+
 extern const BatteryConfig BATTERIES[];
 extern const size_t        BATTERY_COUNT;
 static const size_t        MAX_BATTERIES = 4;   // au-dela, les batteries suivantes sont ignorees
@@ -64,6 +68,13 @@ static const size_t   MAX_RESPONSE_SIZE      = 512;    // taille maximale lue da
 static const bool     STRICT_FRAME_CHECKSUM  = true;
 static const float    MAX_VOLTAGE_V          = 70.0f;   // bornes de validite d'une lecture,
 static const float    MAX_CURRENT_A          = 1000.0f; // identiques a celles de l'add-on
+// ---------------- MPPT Victron (mppt.cpp) ----------------
+static const uint32_t MPPT_SCAN_MS            = 5000;
+static const uint32_t MPPT_CONNECT_TIMEOUT_MS = 8000;
+static const uint32_t MPPT_REPLY_TIMEOUT_MS   = 4000;
+static const uint32_t MPPT_STEP_DELAY_MS      = 300;   // pause entre les ecritures d'ouverture
+static const uint32_t MPPT_AFTER_COMMAND_MS   = 2000;  // reaction du chargeur avant la relecture
+
 // ---------------- Modem LTE-M (-DNETWORK_GSM) ----------------
 // AT+CMNB : 1 = LTE-M (Cat-M1), 2 = NB-IoT, 3 = les deux. Le SIM7080G ne fait ni
 // 2G ni 4G classique : l'operateur doit proposer l'une de ces technologies sur place.
