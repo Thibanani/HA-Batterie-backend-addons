@@ -43,7 +43,7 @@ confirmation. Latence = durée du cycle de veille.
 ```
 HA-Batterie-backend-addons/
 ├── repository.yaml                  # déclaration du dépôt d'add-ons HA
-├── Battery Backend/                 # add-on Home Assistant (version 1.4.0)
+├── Battery Backend/                 # add-on Home Assistant (version 1.5.0)
 │   ├── config.yaml                  # options api_key / sensor_expire_after / batteries, watchdog
 │   ├── build.yaml                   # images de base python 3.12 alpine (aarch64, amd64)
 │   ├── Dockerfile / run.sh          # run.sh exporte API_KEY, SENSOR_EXPIRE_AFTER, MQTT_*, DB_PATH
@@ -259,4 +259,7 @@ Sécurité dépôt :
 3. Réduire énergie et data en LTE-M : intervalle de production (15 min ou plus), PSM du modem,
    reprise de session TLS, espacement des essais après des échecs réseau.
 4. Valider les offsets BMS sur la vraie batterie.
-5. Plus tard : position GNSS, mesures PMU AXP2101 (solaire, batterie de secours).
+5. MPPT Victron SmartSolar 100/20 en Bluetooth (mesures + arrêt du chargeur)  : **code fait**
+   (passerelle 1.0.1, add-on 1.5.0, `ARCHITECTURE.md` §9), **pas encore testé sur le MPPT**.
+   Protocole GATT non officiel.
+6. Plus tard : position GNSS, mesures PMU AXP2101 (solaire, batterie de secours).

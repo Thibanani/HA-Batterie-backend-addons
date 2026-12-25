@@ -5,6 +5,9 @@ Assistant, donc les entites apparaissent automatiquement, sans YAML a
 ecrire), et renvoie la commande en attente (coupure / retablissement
 de la decharge) a appliquer au prochain reveil de l'ESP32.
 
+Recoit de meme les mesures du MPPT Victron (POST /mppt) et renvoie l'arret ou la remise
+en marche du chargeur.
+
 Sert aussi a la passerelle son nouveau firmware (GET /firmware) : l'utilisateur
 depose un paquet .ota et lance l'installation depuis la page de l'add-on dans
 Home Assistant (page.html, port PAGE_PORT, jamais expose ; ARCHITECTURE.md, section 8).
@@ -85,6 +88,12 @@ LIMITS = {
     "current_a": (-1000.0, 1000.0),
     "soc_pct": (0, 100),
     "soh_pct": (0, 100),
+    # MPPT (modele 100/20, avec de la marge)
+    "panel_v": (0.0, 150.0),
+    "panel_w": (0.0, 5000.0),
+    "battery_v": (0.0, 70.0),
+    "battery_a": (0.0, 100.0),
+    "state": (0, 255),
 }
 
 db_lock = threading.Lock()
@@ -284,6 +293,134 @@ def mqtt_callback(func):
 
     wrapper.__name__ = func.__name__
     return wrapper
+
+
+# ---------------- MPPT Victron (ARCHITECTURE.md, section 9) ----------------
+MPPT_SENSOR_TOPIC = f"{DISCOVERY_PREFIX}/sensor/victron_mppt"
+MPPT_SWITCH_TOPIC = f"{DISCOVERY_PREFIX}/switch/victron_mppt_charger"
+MPPT_PENDING_KEY = "#mppt"   # "#" est interdit dans un identifiant de batterie
+MPPT_ACTIONS = {"OFF": "charger_off", "ON": "charger_on"}
+MPPT_STATES = {
+    0: "Pas de charge", 2: "Défaut", 3: "Bulk", 4: "Absorption", 5: "Float",
+    7: "Égalisation manuelle", 245: "Démarrage", 247: "Égalisation automatique",
+    252: "Commande externe",
+}
+# Codes envoyes par la passerelle (mppt.h) -> texte affiche dans Home Assistant.
+MPPT_ERRORS = {
+    "not_configured": "Adresse du MPPT à renseigner dans la passerelle",
+    "not_found": "MPPT introuvable en Bluetooth",
+    "connect": "Connexion impossible (VictronConnect ouvert ?)",
+    "pin": "Code PIN refusé, plus d'essai avant un redémarrage",
+    "pairing": "Appairage impossible",
+    "service": "Service Bluetooth Victron introuvable",
+    "no_answer": "Le MPPT ne répond pas aux demandes",
+    "unchanged": "Commande sans effet sur le MPPT",
+}
+
+
+def publish_mppt_discovery(client):
+    common = {
+        "availability_topic": AVAILABILITY_TOPIC,
+        "device": {
+            "identifiers": ["victron_mppt"],
+            "name": "MPPT Victron",
+            "manufacturer": "Victron Energy",
+            "model": "SmartSolar MPPT",
+        },
+    }
+    # cle -> (nom, unite, device_class)
+    sensors = {
+        "panel_v": ("Tension solaire", "V", "voltage"),
+        "panel_a": ("Courant solaire", "A", "current"),
+        "panel_w": ("Puissance solaire", "W", "power"),
+        "battery_v": ("Tension batterie", "V", "voltage"),
+        "battery_a": ("Courant batterie", "A", "current"),
+        "state": ("Phase de charge", None, None),
+    }
+    for key, (name, unit, device_class) in sensors.items():
+        payload = {
+            "name": name,
+            "unique_id": f"victron_mppt_{key}",
+            "state_topic": f"{MPPT_SENSOR_TOPIC}/state",
+            "value_template": f"{{{{ value_json.{key} }}}}",
+            **common,
+        }
+        if unit:
+            payload.update(unit_of_measurement=unit, device_class=device_class,
+                           state_class="measurement", suggested_display_precision=2)
+        else:
+            payload["icon"] = "mdi:solar-power"
+        if SENSOR_EXPIRE_AFTER:
+            payload["expire_after"] = SENSOR_EXPIRE_AFTER
+        client.publish(f"{MPPT_SENSOR_TOPIC}_{key}/config", json.dumps(payload), retain=True)
+    client.publish(f"{MPPT_SENSOR_TOPIC}_link/config", json.dumps({
+        "name": "Liaison",
+        "unique_id": "victron_mppt_link",
+        "state_topic": f"{MPPT_SENSOR_TOPIC}_link/state",
+        "icon": "mdi:bluetooth",
+        "entity_category": "diagnostic",
+        **common,
+    }), retain=True)
+    client.publish(f"{MPPT_SWITCH_TOPIC}/config", json.dumps({
+        "name": "Chargeur",
+        "unique_id": "victron_mppt_charger",
+        "state_topic": f"{MPPT_SWITCH_TOPIC}/state",
+        "command_topic": f"{MPPT_SWITCH_TOPIC}/set",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "icon": "mdi:solar-power-variant",
+        **common,
+    }), retain=True)
+    client.subscribe(f"{MPPT_SWITCH_TOPIC}/set", qos=1)
+
+
+def queue_command(key: str, action: str):
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO pending_commands (mac, action) VALUES (?, ?) "
+            "ON CONFLICT(mac) DO UPDATE SET action=excluded.action",
+            (key, action),
+        )
+    log(f"Commande en attente pour {key} : {action}")
+
+
+def handle_mppt_report(report: dict):
+    """Publie le rapport du MPPT ; renvoie la commande en attente, ou None."""
+    if "mppt_seen" not in get_gateway_state():   # les entites n'existent qu'avec un MPPT
+        set_gateway_state(mppt_seen="1")
+        publish_mppt_discovery(mqtt_client)
+
+    link = "OK"
+    if report["error"]:
+        link = MPPT_ERRORS.get(report["error"], f"Échec ({report['error']})")
+        if report["seen"]:
+            link += f". Victron à portée : {report['seen']}"
+        log(f"MPPT : {link}")
+    mqtt_client.publish(f"{MPPT_SENSOR_TOPIC}_link/state", link[:250], retain=True)
+
+    if report["charger_off"] is None:   # pas de lecture : la commande attend la prochaine
+        return None
+    values = {key: report[key] for key in ("panel_v", "panel_w", "battery_v", "battery_a")}
+    # Courant des panneaux non fourni par les modeles 10 a 20 A. Sous 1 V (nuit), nul.
+    volts, watts = report["panel_v"], report["panel_w"]
+    values["panel_a"] = (None if volts is None or watts is None
+                         else round(watts / volts, 2) if volts >= 1 else 0.0)
+    state = report["state"]
+    values["state"] = None if state is None else MPPT_STATES.get(state, f"Inconnue ({state})")
+    mqtt_client.publish(f"{MPPT_SENSOR_TOPIC}/state", json.dumps(values))
+    mqtt_client.publish(f"{MPPT_SWITCH_TOPIC}/state",
+                        "OFF" if report["charger_off"] else "ON", retain=True)
+
+    # La commande n'est oubliee qu'une fois l'etat voulu relu, ou si le MPPT n'obeit pas :
+    # une connexion Bluetooth ratee apres sa livraison ne doit pas la perdre.
+    current = "charger_off" if report["charger_off"] else "charger_on"
+    with db() as conn:
+        row = conn.execute("SELECT action FROM pending_commands WHERE mac = ?",
+                           (MPPT_PENDING_KEY,)).fetchone()
+        if row and (row[0] == current or report["error"] == "unchanged"):
+            conn.execute("DELETE FROM pending_commands WHERE mac = ?", (MPPT_PENDING_KEY,))
+            row = None
+    return row[0] if row else None
 
 
 # ---------------- Mise a jour de la passerelle (ARCHITECTURE.md, section 8) ----------------
@@ -784,6 +921,8 @@ def on_connect(client, userdata, flags, rc):
     publish_firmware_discovery(client)
     publish_firmware_state(client)
     client.subscribe(f"{UPDATE_TOPIC}/set", qos=1)
+    if "mppt_seen" in get_gateway_state():
+        publish_mppt_discovery(client)
     client.publish(AVAILABILITY_TOPIC, "online", qos=1, retain=True)
 
 
@@ -809,6 +948,13 @@ def on_message(client, userdata, msg):
         else:
             request_install()
         return
+    if msg.topic == f"{MPPT_SWITCH_TOPIC}/set":
+        action = MPPT_ACTIONS.get(msg.payload.decode("ascii", errors="replace"))
+        if msg.retain or action is None:
+            log(f"Commande du MPPT ignoree : retenue ou inattendue {msg.payload[:20]!r}")
+        else:
+            queue_command(MPPT_PENDING_KEY, action)
+        return
     # L'utilisateur a bascule le switch "decharge" dans Home Assistant.
     mac = next((m for m, s in BATTERIES.items() if command_topic(s) == msg.topic), None)
     if not mac:
@@ -818,13 +964,7 @@ def on_message(client, userdata, msg):
     if action is None:
         log(f"Commande MQTT ignoree pour {mac} : valeur inattendue {payload[:20]!r}")
         return
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO pending_commands (mac, action) VALUES (?, ?) "
-            "ON CONFLICT(mac) DO UPDATE SET action=excluded.action",
-            (mac, action),
-        )
-    log(f"Commande en attente pour {mac} : {action}")
+    queue_command(mac, action)
 
 
 def get_all_status():
@@ -912,6 +1052,32 @@ def parse_report(data) -> dict:
         "fw": _version(data["fw"]) if "fw" in data else None,
         "ota_err": _ota_error(data["ota_err"]) if "ota_err" in data else None,
     }
+
+
+def parse_mppt_report(data) -> dict:
+    """Valide le JSON de POST /mppt : des mesures ("charger_off" present), un echec
+    ("error"), ou les deux. Une mesure absente (null) ou aberrante vaut None."""
+    if not isinstance(data, dict):
+        raise InvalidReport("le corps doit etre un objet JSON")
+    error, seen = data.get("error"), data.get("seen", "")
+    if error is not None and not (isinstance(error, str) and OTA_ERROR_RE.fullmatch(error)):
+        raise InvalidReport("error invalide")
+    if not isinstance(seen, str) or len(seen) > 200 or not seen.isprintable():
+        raise InvalidReport("seen invalide")
+    charger_off = data.get("charger_off")
+    if charger_off is None and error is None:
+        raise InvalidReport("charger_off ou error attendu")
+    if charger_off is not None and not isinstance(charger_off, bool):
+        raise InvalidReport("charger_off doit etre un booleen")
+    report = {"error": error, "seen": seen, "charger_off": charger_off}
+    for key in ("panel_v", "panel_w", "battery_v", "battery_a", "state"):
+        report[key] = None
+        if data.get(key) is not None:
+            try:
+                report[key] = _number(data, key, integer=key == "state")
+            except InvalidReport as e:
+                log(f"MPPT : mesure ignoree : {e}")   # ne doit pas bloquer les commandes
+    return report
 
 
 def parse_firmware_query(query: str) -> tuple:
@@ -1042,9 +1208,17 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(404, "not found")
 
     def _handle_post(self):
-        if self.path != "/report":
+        if self.path not in ("/report", "/mppt"):
             raise HttpError(404, "not found")
         self._require_api_key()
+
+        if self.path == "/mppt":
+            try:
+                command = handle_mppt_report(parse_mppt_report(self._read_json_body()))
+            except InvalidReport as e:
+                raise HttpError(400, str(e))
+            self._send_json(200, {"commands": [command] if command else []})
+            return
 
         try:
             report = parse_report(self._read_json_body())

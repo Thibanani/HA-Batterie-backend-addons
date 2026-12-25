@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.0.1"
 
 #ifndef OTA_BOARD
   #error "Definir la carte dans platformio.ini : -DOTA_BOARD (lilygo ou esp32dev)"

@@ -164,18 +164,17 @@ static int sendWithRetry(const char* path, const String* payload) {
   return code;
 }
 
-bool postReport(const BatteryConfig &cfg, const BatteryReading &r, Cmd &cmdOut,
-                FirmwareExchange* firmware) {
-  cmdOut = Cmd::None;
+// Envoie un JSON et lit la reponse ; true si le serveur a repondu 200. body reste vide si la
+// reponse est trop grande (rapport accepte, mais sans commande exploitable).
+static bool postJson(const char* path, const String &payload, String &body) {
   if (!networkIsConnected()) {
     DEBUG_PRINTLN("[HTTP] Pas de reseau : rapport ignore.");
     return false;
   }
   setupHttp();
 
-  String payload = buildPayload(cfg, r, firmware);
   DEBUG_PRINTLN("[HTTP] POST " + payload);
-  if (sendWithRetry(SERVER_PATH, &payload) != 200) return false;
+  if (sendWithRetry(path, &payload) != 200) return false;
 
   // Reponse attendue : {"commands": [...]}, quelques dizaines d'octets.
   // Une reponse plus grande n'est pas lue (protection de la memoire).
@@ -183,11 +182,56 @@ bool postReport(const BatteryConfig &cfg, const BatteryReading &r, Cmd &cmdOut,
   if (size > (long)MAX_RESPONSE_SIZE) {
     DEBUG_PRINTF("[HTTP] Reponse trop grande (%ld octets) : ignoree.\n", size);
     g_http.stop();
-    return true;                             // rapport accepte, sans commande exploitable
+    return true;
   }
-  String body = g_http.responseBody();       // connexion gardee pour la requete suivante
+  body = g_http.responseBody();              // connexion gardee pour la requete suivante
   DEBUG_PRINTLN("[HTTP] " + body);
-  if (body.length() <= MAX_RESPONSE_SIZE) cmdOut = parseResponse(body, firmware);
+  if (body.length() > MAX_RESPONSE_SIZE) body = "";
+  return true;
+}
+
+bool postReport(const BatteryConfig &cfg, const BatteryReading &r, Cmd &cmdOut,
+                FirmwareExchange* firmware) {
+  cmdOut = Cmd::None;
+  String body;
+  if (!postJson(SERVER_PATH, buildPayload(cfg, r, firmware), body)) return false;
+  if (body.length() > 0) cmdOut = parseResponse(body, firmware);
+  return true;
+}
+
+// ---------------- MPPT ----------------
+static void setNumber(JsonDocument &doc, const char* key, bool known, float value) {
+  if (known) doc[key] = serialized(String(value, 2));
+  else       doc[key] = nullptr;
+}
+
+bool postMppt(const MpptResult &r, ChargerCmd &cmdOut) {
+  cmdOut = ChargerCmd::None;
+  StaticJsonDocument<512> doc;
+  if (r.error[0]) doc["error"] = r.error;
+  if (r.seen[0])  doc["seen"]  = (const char*)r.seen;
+  const MpptReading &m = r.reading;
+  if (m.hasMode) {
+    doc["charger_off"] = m.isOff();
+    if (m.hasState) doc["state"] = m.state;
+    else            doc["state"] = nullptr;
+    setNumber(doc, "panel_v", m.hasPanelV, m.panelV);
+    setNumber(doc, "panel_w", m.hasPanelW, m.panelW);
+    setNumber(doc, "battery_v", m.hasBattV, m.battV);
+    setNumber(doc, "battery_a", m.hasBattA, m.battA);
+  }
+  String payload, body;
+  serializeJson(doc, payload);
+  if (!postJson(MPPT_PATH, payload, body)) return false;
+
+  StaticJsonDocument<256> answer;
+  if (deserializeJson(answer, body)) return true;
+  for (JsonVariant v : answer["commands"].as<JsonArray>()) {
+    const char* action = v.as<const char*>();
+    if (action == nullptr) continue;
+    if (strcmp(action, "charger_off") == 0)     cmdOut = ChargerCmd::Off;
+    else if (strcmp(action, "charger_on") == 0) cmdOut = ChargerCmd::On;
+  }
   return true;
 }
 

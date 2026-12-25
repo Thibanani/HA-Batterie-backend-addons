@@ -9,13 +9,15 @@
  *   3. si une commande est recue : connexion BLE, ecriture de la commande,
  *      relecture du statut pour verifier, puis nouveau rapport de
  *      confirmation (Home Assistant se met a jour sans attendre le cycle suivant)
- *   4. si le serveur demande une mise a jour : telechargement et installation (ota.h)
+ *   4. MPPT Victron : POST /mppt, puis arret / remise en marche du chargeur si demande
+ *   5. si le serveur demande une mise a jour : telechargement et installation (ota.h)
  *
  * Organisation du code (src/) :
  *   config.h/.cpp       reglages, reseau, serveur, liste des batteries (A PERSONNALISER)
  *   types.h             structures communes
  *   debug.h             macros de traces serie (mode debug / release)
  *   ble_battery.h/.cpp  dialogue Bluetooth avec le BMS
+ *   mppt.h/.cpp         dialogue Bluetooth avec le MPPT Victron
  *   network.h           liaison internet (transport TCP), une implementation par
  *                       transport : network_gsm.cpp (LTE-M), network_wifi.cpp (banc)
  *   report.h/.cpp       echanges HTTPS avec le serveur (communs a tous les transports)
@@ -35,6 +37,7 @@
 #include <Arduino.h>
 #include <esp_task_wdt.h>
 #include "ble_battery.h"
+#include "mppt.h"
 #include "debug.h"
 #include "network.h"
 #include "report.h"
@@ -89,6 +92,24 @@ static void rememberReport(size_t i, const BatteryReading &r) {
 static uint32_t heartbeatCycles() {
   uint32_t n = (uint32_t)((uint64_t)REPORT_HEARTBEAT_S * 1000 / CYCLE_INTERVAL_MS);
   return n > 0 ? n : 1;
+}
+
+// ---------------- MPPT ----------------
+// Envoie le resultat, applique la commande eventuelle et la confirme. Renvoie false si une
+// commande a ete appliquee sans que le serveur en ait recu le resultat.
+static bool exchangeMppt() {
+  MpptResult result = readMppt();
+  bool confirmed = true;
+  for (int round = 0; round < MAX_ROUNDS; round++) {
+    ChargerCmd cmd = ChargerCmd::None;
+    if (!postMppt(result, cmd)) return confirmed;
+    confirmed = true;
+    esp_task_wdt_reset();                  // rapport accepte : cycle non bloque
+    if (cmd == ChargerCmd::None) break;    // le serveur garde la commande tant qu'elle n'est pas confirmee
+    result = applyCharger(cmd);
+    confirmed = false;
+  }
+  return confirmed;
 }
 
 // ---------------- Cycle complet ----------------
@@ -158,8 +179,14 @@ static bool runCycle() {
   }
   if (anySent) g_cyclesSinceReport = 0;
 
-  // 4. Mise a jour, en dernier : une commande de decharge passe toujours avant.
+  // 4. MPPT, seulement si un rapport est parti : ses valeurs changent sans cesse au soleil,
+  // il ne declenche jamais d'envoi a lui seul. Lu apres les rapports des batteries, qu'un
+  // blocage de ce code ne doit pas empecher. Pas a l'essai d'une nouvelle version : si elle etait remplacee par l'ancienne
+  // juste apres un arret du chargeur, plus rien ne pourrait le relancer a distance.
   bool unconfirmed = false;
+  if (anySent && !otaOnTrial()) unconfirmed = !exchangeMppt();
+
+  // 5. Mise a jour, en dernier : les commandes passent toujours avant.
   for (size_t i = 0; i < count; i++) unconfirmed = unconfirmed || slots[i].unconfirmed;
   if (anySent && !unconfirmed) otaUpdate(firmware);
   return anySent;

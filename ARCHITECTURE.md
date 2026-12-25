@@ -84,6 +84,7 @@ sequenceDiagram
 | Méthode | Chemin | Authentification | Rôle |
 |---|---|---|---|
 | `POST` | `/report` | en-tête `X-API-Key` | Rapport d'une batterie ; réponse `{"commands": [...]}` |
+| `POST` | `/mppt` | en-tête `X-API-Key` | Rapport du MPPT Victron ; réponse `{"commands": [...]}` (§9) |
 | `GET` | `/status` | en-tête `X-API-Key` | Dernier état connu de chaque batterie |
 | `GET` | `/firmware` | en-tête `X-API-Key` | Bloc du paquet de mise à jour demandé (§8) |
 | `GET` | `/health` | aucune | Vivacité (watchdog du Supervisor) |
@@ -323,6 +324,7 @@ Ces valeurs sont réparties entre la passerelle et l'add-on et doivent être mod
 | `MAX_VOLTAGE_V`, `MAX_CURRENT_A`, SOC / SOH ≤ 100 | `LIMITS` (`main.py`) | Identiques |
 | `SERVER_HOST`, `SERVER_PATH` | URL publique de l'add-on via Cloudflare | Cohérentes |
 | `root_ca.h` | autorité du certificat Cloudflare | La racine de la chaîne présentée doit y figurer |
+| `mppt.h` (codes d'erreur), `postMppt()` | `MPPT_ERRORS`, `parse_mppt_report` (`main.py`) | Mêmes codes et mêmes champs (§9) |
 | `ota_package.h` (en-tête), `tools/paquet_ota.py` | lecture du paquet (`main.py`) | Même format (§8.1) |
 | `OTA_CHUNK_SIZE` (32 Ko) | `MAX_FIRMWARE_CHUNK` (64 Ko) | Inférieur ou égal |
 | `SECRET_OTA_PUBLIC_KEY` (`include/secrets.h`) | — | Clé publique de la clé privée qui signe les paquets |
@@ -439,7 +441,35 @@ La page règle aussi la journalisation des contrôles réussis du watchdog (dés
 
 ---
 
-## 9. Arborescence
+## 9. MPPT Victron SmartSolar
+
+Mesures et arrêt du chargeur en Bluetooth, sans câble. **Pas encore testé sur le vrai MPPT.**
+
+- Protocole GATT de VictronConnect, **non officiel** (rétro-ingénierie, sources dans
+  `victron_protocol.h`), avec appairage par code PIN (`SECRET_MPPT_PIN`). L'annonce « Instant
+  Readout » ne suffit pas : lecture seule, et sans tension des panneaux.
+- `MPPT_BLE_ADDRESS` (`config.cpp`) vide ou introuvable : aucune connexion, mais le nom et
+  l'adresse des appareils Victron entendus remontent dans Home Assistant. Jamais de choix
+  automatique : au port, ce pourrait être le MPPT d'un voisin.
+- Le MPPT est lu seulement quand un rapport de batterie vient d'être accepté ; il ne déclenche jamais d'envoi et
+  son échec ne bloque ni les batteries ni la mise à jour. Un code PIN refusé n'est pas retenté
+  avant un redémarrage complet.
+- `POST /mppt` après les batteries : `{"charger_off": false, "state": 3, "panel_v": 20.00,
+  "panel_w": 100.00, "battery_v": 13.40, "battery_a": 7.30}` (mesure absente : `null`), ou
+  `{"error": "not_found", "seen": "..."}`, ou les deux après une commande sans effet.
+  Réponse : `charger_off` / `charger_on`, livrée après une lecture réussie, appliquée puis relue
+  dans le même cycle. L'add-on la répète jusqu'à relire l'état voulu (ou `unchanged`).
+- Courant des panneaux calculé par l'add-on (puissance / tension) : les modèles 10 à 20 A ne le
+  donnent pas.
+- Entités (`homeassistant/{sensor,switch}/victron_mppt*`), créées au premier rapport du MPPT :
+  6 mesures, « Liaison » (diagnostic), interrupteur « Chargeur ».
+- L'arrêt reste mémorisé dans le MPPT. Pas d'échange avec le serveur tant qu'une version est à
+  l'essai (§8.5). Si la passerelle tombe en panne chargeur arrêté, seul VictronConnect, à bord,
+  peut le relancer.
+
+---
+
+## 10. Arborescence
 
 ```
 HA-Batterie-backend-addons/
