@@ -43,7 +43,7 @@ confirmation. Latence = durée du cycle de veille.
 ```
 HA-Batterie-backend-addons/
 ├── repository.yaml                  # déclaration du dépôt d'add-ons HA
-├── Battery Backend/                 # add-on Home Assistant (version 1.2.0)
+├── Battery Backend/                 # add-on Home Assistant (version 1.3.0)
 │   ├── config.yaml                  # options api_key / sensor_expire_after / batteries, watchdog
 │   ├── build.yaml                   # images de base python 3.12 alpine (aarch64, amd64)
 │   ├── Dockerfile / run.sh          # run.sh exporte API_KEY, SENSOR_EXPIRE_AFTER, MQTT_*, DB_PATH
@@ -166,7 +166,8 @@ HA-Batterie-backend-addons/
 
 ### 3.4 Mise à jour à distance
 - Décrite dans `ARCHITECTURE.md` §8. Passerelle : `ota.cpp`, `ota_package.cpp`, `tools/paquet_ota.py` ;
-  add-on 1.2.0 : dossier de paquets, `GET /firmware`, entité « Mise à jour » dans Home Assistant.
+  add-on : `GET /firmware`, entité « Mise à jour » dans Home Assistant (1.2.0), page `page.html`
+  de dépôt et de suivi par l'ingress (1.3.0).
 - Première installation par USB obligatoire, avec `SECRET_OTA_PUBLIC_KEY` rempli.
 - L'ESP32 du banc (`esp32dev-*`) utilise maintenant `min_spiffs.csv` (deux emplacements) : le mécanisme
   complet se teste en WiFi, sans consommer de data. À reflasher par USB une fois.

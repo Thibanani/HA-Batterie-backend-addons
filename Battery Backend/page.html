@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Passerelle batteries</title>
+<style>
+  :root { color-scheme: light dark; --fond: #f4f5f7; --carte: #fff; --texte: #1c1f23; --doux: #5d6670;
+          --trait: #d9dde2; --action: #0b6bcb; --sur-action: #fff; --erreur: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fond: #111417; --carte: #1c2024; --texte: #e6e8ea; --doux: #9aa4ae;
+            --trait: #343a41; --action: #6cb2ff; --sur-action: #0a1a2a; --erreur: #ff9b92; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px; background: var(--fond); color: var(--texte);
+         font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 16px; }
+  h2 { font-size: 1.05rem; margin: 0 0 8px; }
+  section { background: var(--carte); border: 1px solid var(--trait); border-radius: 12px;
+            padding: 16px; margin-bottom: 16px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 20px; margin: 0; }
+  dt { color: var(--doux); } dd { margin: 0; overflow-wrap: anywhere; }
+  p { margin: 0 0 12px; } p:last-child { margin-bottom: 0; }
+  .doux { color: var(--doux); font-size: .92rem; }
+  .bouton { display: inline-block; }
+  .actions { display: flex; margin-top: 16px; flex-wrap: wrap; gap: 8px; }
+  button, .bouton { font: inherit; padding: 9px 16px; border-radius: 8px; border: 1px solid var(--trait);
+                    background: transparent; color: var(--texte); cursor: pointer; }
+  .principal { background: var(--action); border-color: var(--action); color: var(--sur-action); }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, input:focus-visible + .bouton { outline: 3px solid var(--action); outline-offset: 2px; }
+  input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  progress { width: 100%; height: 12px; accent-color: var(--action); }
+  #message { color: var(--erreur); } [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mise à jour de la passerelle</h1>
+
+  <section>
+    <dl>
+      <dt>Version en service</dt><dd id="installee">…</dd>
+      <dt>Dernier rapport</dt><dd id="rapport">…</dd>
+      <dt>Dernier résultat</dt><dd id="resultat">…</dd>
+    </dl>
+  </section>
+
+  <section>
+    <div id="vide">
+      <h2>Aucune mise à jour en attente</h2>
+      <p class="doux">Choisir le fichier <code>.ota</code> créé sur le PC par <code>paquet_ota.py</code>.</p>
+    </div>
+    <div id="paquet" hidden>
+      <h2 id="titre"></h2>
+      <p class="doux" id="details"></p>
+    </div>
+    <div id="encours" hidden>
+      <p><progress id="barre" max="100" aria-label="Téléchargement"></progress></p>
+      <p id="etape" role="status"></p>
+    </div>
+    <p id="message" role="alert" hidden></p>
+    <div class="actions">
+      <button class="principal" id="installer" hidden>Installer</button>
+      <button id="annuler" hidden>Annuler l'installation</button>
+      <span id="choix"><input type="file" id="fichier" accept=".ota"><label class="bouton" for="fichier" id="choisir">Choisir un fichier</label></span>
+      <button id="supprimer" hidden>Supprimer le fichier</button>
+    </div>
+  </section>
+
+  <p class="doux">La passerelle vérifie la signature, essaie la nouvelle version et revient seule à l'ancienne
+    si elle ne fonctionne pas. Le fichier contient la clé API : ne pas le partager.</p>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const date = iso => iso ? new Date(iso).toLocaleString("fr-FR", { dateStyle: "medium", timeStyle: "short" }) : null;
+const montrer = (id, oui) => { el(id).hidden = !oui; };
+const TAILLE_MAX = 0x640000 + 160;   // MAX_OTA_IMAGE_SIZE + en-tête (main.py)
+let occupe = false;
+
+function erreur(texte) { el("message").textContent = texte || ""; montrer("message", !!texte); }
+
+function afficher(s) {
+  el("installee").textContent = s.installed
+    || "Inconnue : flasher une première fois par câble USB un firmware capable de se mettre à jour";
+  el("rapport").textContent = date(s.last_report) || "Aucun";
+  el("resultat").textContent = s.last_result ? `${s.last_result} (${date(s.last_result_at)})` : "Aucun";
+
+  const p = s.package, enCours = !!s.requested;
+  montrer("vide", !p && !enCours);
+  montrer("paquet", !!p || enCours);
+  montrer("encours", enCours);
+  montrer("installer", !!p && p.newer && !enCours);
+  montrer("annuler", enCours);
+  montrer("supprimer", !!p && !enCours);
+  montrer("choix", !enCours);
+  el("installer").disabled = !s.installed;
+  el("choisir").textContent = p ? "Choisir un autre fichier" : "Choisir un fichier";
+  if (p) {
+    el("titre").textContent = enCours ? `Installation de la version ${s.requested}`
+      : p.newer ? `Version ${p.version} prête à installer` : `Version ${p.version} déjà en service ou dépassée`;
+    el("details").textContent = `Carte ${p.board}, ${Math.round(p.size / 1024)} Ko`;
+  } else if (enCours) {
+    el("titre").textContent = `Installation de la version ${s.requested}`;
+    el("details").textContent = "";
+  }
+  if (enCours) {
+    if (s.progress === null) el("barre").removeAttribute("value"); else el("barre").value = s.progress;
+    el("etape").textContent = s.progress === null
+      ? "En attente du prochain rapport de la passerelle (jusqu'à 1 h)."
+      : s.progress < 100 ? `${s.progress} % envoyés. Si la liaison coupe, la suite partira au prochain réveil.`
+      : "Fichier envoyé. La passerelle vérifie et essaie la nouvelle version.";
+  }
+}
+
+async function appel(chemin, options) {
+  let reponse;
+  try { reponse = await fetch(chemin, options); }
+  catch { throw new Error("L'add-on ne répond pas."); }
+  const donnees = await reponse.json().catch(() => ({}));
+  if (!reponse.ok) throw new Error(donnees.error || `Erreur ${reponse.status}`);
+  return donnees;
+}
+
+async function agir(chemin, corps) {
+  if (occupe) return;
+  occupe = true;
+  erreur("");
+  document.querySelectorAll("button, input").forEach(b => { b.disabled = true; });
+  if (corps) el("choisir").textContent = "Envoi…";
+  try {
+    await appel(chemin, { method: "POST", body: corps, headers: { "X-Requested-With": "battery-backend" } });
+  } catch (e) { erreur(e.message); }
+  document.querySelectorAll("button, input").forEach(b => { b.disabled = false; });
+  occupe = false;
+  await actualiser();
+}
+
+async function actualiser() {
+  if (occupe) return;
+  try {
+    const s = await appel("state");
+    if (!occupe) afficher(s);
+  } catch (e) { erreur(e.message); }
+}
+
+el("fichier").addEventListener("change", e => {
+  const fichier = e.target.files[0];
+  e.target.value = "";
+  if (!fichier) return;
+  if (fichier.size > TAILLE_MAX) erreur("Fichier trop grand : ce n'est pas une mise à jour de la passerelle.");
+  else agir("package", fichier);
+});
+el("installer").addEventListener("click", () => agir("install"));
+el("annuler").addEventListener("click", () => agir("cancel"));
+el("supprimer").addEventListener("click", () => agir("delete"));
+actualiser();
+setInterval(actualiser, 5000);
+</script>
+</body>
+</html>

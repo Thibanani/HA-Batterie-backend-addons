@@ -182,7 +182,7 @@ flowchart TD
   180 s en WiFi ; pendant un téléchargement, réarmé à chaque 4 Ko écrits, dans la limite de
   `OTA_MAX_DURATION_S` = 900 s). Après un redémarrage anormal, le cycle est sauté pour éviter une boucle de
   redémarrages qui viderait la batterie.
-- Nouvelle version à l'essai (§8.4) : jusqu'à 3 cycles sans deep sleep avant validation ou retour
+- Nouvelle version à l'essai (§8.5) : jusqu'à 3 cycles sans deep sleep avant validation ou retour
   arrière.
 - Dernières valeurs envoyées et compteur de cycles en mémoire RTC (conservée en deep sleep).
 
@@ -343,10 +343,9 @@ sequenceDiagram
     participant AD as Add-on
     participant GW as Passerelle
     U->>U: compile puis signe (tools/paquet_ota.py) : passerelle-1.1.0.ota
-    U->>AD: dépose le fichier dans le dossier de l'add-on
+    U->>AD: dépose le fichier sur la page de l'add-on
     AD->>HA: entité « Mise à jour » : 1.1.0 disponible
-    U->>HA: Installer
-    HA->>AD: MQTT set = INSTALL
+    U->>AD: Installer (page de l'add-on, ou entité de HA par MQTT)
     GW->>AD: POST /report {..., "fw": "1.0.0"}
     AD-->>GW: {"commands": [], "firmware": {"version": "1.1.0", "size": 737056}}
     Note over GW: commandes de décharge traitées d'abord
@@ -411,7 +410,16 @@ Home Assistant (`installed_version`, `latest_version`, `in_progress`, `update_pe
 seule la valeur exacte `INSTALL`, non retenue, déclenche une installation.
 `homeassistant/sensor/gateway_firmware_result/{config,state}` : dernier résultat, en clair.
 
-### 8.4 Sûreté
+### 8.4 Page de l'add-on
+
+`page.html`, servie par l'ingress de Home Assistant (administrateurs seulement) sur le port interne
+8099 : dépôt du paquet (enregistré sous `page.ota` dans `OTA_DIR`), installation, annulation,
+suppression. Serveur distinct du port 8000, qui est public via Cloudflare : la page n'y existe pas.
+Seul le proxy de Home Assistant (172.30.32.2) est accepté, et chaque action exige l'en-tête
+`X-Requested-With: battery-backend` (requêtes forgées par un autre site). Pas de dépôt ni de
+suppression pendant une installation : l'annuler d'abord.
+
+### 8.5 Sûreté
 
 - Jamais d'installation automatique ; la version doit être strictement supérieure à celle en
   service (un ancien paquet signé ne peut pas être rejoué).

@@ -6,8 +6,8 @@ ecrire), et renvoie la commande en attente (coupure / retablissement
 de la decharge) a appliquer au prochain reveil de l'ESP32.
 
 Sert aussi a la passerelle son nouveau firmware (GET /firmware) : l'utilisateur
-depose un paquet .ota dans OTA_DIR puis lance l'installation depuis Home
-Assistant (voir ARCHITECTURE.md, section 8).
+depose un paquet .ota et lance l'installation depuis la page de l'add-on dans
+Home Assistant (page.html, port PAGE_PORT, jamais expose ; ARCHITECTURE.md, section 8).
 
 Ecrit uniquement avec la bibliotheque standard (http.server, sqlite3,
 json, secrets) + paho-mqtt, pour rester leger et eviter toute dependance a
@@ -16,6 +16,7 @@ compiler sur l'image Alpine/ARM de l'add-on.
 Variables d'environnement (injectees par run.sh via bashio) :
   API_KEY, SENSOR_EXPIRE_AFTER, MQTT_HOST, MQTT_PORT, MQTT_USERNAME,
   MQTT_PASSWORD, DB_PATH
+PAGE_PEER : seule adresse autorisee sur la page (le proxy de Home Assistant).
 OTA_DIR (dossier des paquets .ota) vaut /config par defaut : le dossier de
 l'add-on, monte par Home Assistant (config.yaml, map: addon_config).
 La liste des batteries est lue dans les options de l'add-on (OPTIONS_PATH,
@@ -312,6 +313,8 @@ class OtaPackage(NamedTuple):
 ota_lock = threading.RLock()
 ota_package = None      # paquet retenu, le seul dont les octets restent en memoire
 ota_progress = None     # % telecharge par la passerelle (None : pas commence)
+# Un seul parcours du dossier a la fois (thread periodique, page). Pris AVANT ota_lock.
+_scan_lock = threading.Lock()
 # Reserves au parcours du dossier : nom -> (etat du fichier, paquet sans octets ou None).
 _ota_files = {}
 _ota_notices = set()    # avertissements du dernier parcours, pour ne pas les repeter
@@ -348,11 +351,11 @@ def parse_ota_package(name: str, data: bytes) -> OtaPackage:
         raise InvalidPackage("fichier incomplet")
     magic, fmt, size, version, board, digest, _ = OTA_HEADER.unpack_from(data)
     if magic != OTA_MAGIC:
-        raise InvalidPackage("ce n'est pas un paquet de mise a jour")
+        raise InvalidPackage("ce n'est pas un paquet de mise à jour")
     if fmt != OTA_FORMAT:
         raise InvalidPackage(f"format {fmt} inconnu")
     if size == 0 or size != len(data) - OTA_HEADER.size:
-        raise InvalidPackage("taille incorrecte (copie en cours ou fichier tronque)")
+        raise InvalidPackage("taille incorrecte (copie en cours ou fichier tronqué)")
     # Un octet non ASCII ou nul au milieu reste dans le texte et fait echouer la suite.
     version = version.rstrip(b"\0").decode("latin-1")
     board = board.rstrip(b"\0").decode("latin-1")
@@ -408,14 +411,15 @@ def list_ota_files(notices: set):
 def scan_ota_dir():
     """Parcourt OTA_DIR et choisit le paquet a proposer (version la plus haute)."""
     global _ota_notices
-    notices = set()
-    files = list_ota_files(notices)
-    if files is not None:
-        packages = _read_packages(files, notices)
-        _choose_package(packages, set(files) - {p.name for p in packages}, notices)
-    for notice in sorted(notices - _ota_notices):
-        log(notice)
-    _ota_notices = notices
+    with _scan_lock:
+        notices = set()
+        files = list_ota_files(notices)
+        if files is not None:
+            packages = _read_packages(files, notices)
+            _choose_package(packages, set(files) - {p.name for p in packages}, notices)
+        for notice in sorted(notices - _ota_notices):
+            log(notice)
+        _ota_notices = notices
 
 
 def _read_packages(files: dict, notices: set) -> list:
@@ -562,14 +566,14 @@ def publish_firmware_state(client):
 
 
 def request_install():
-    """L'utilisateur a demande l'installation dans Home Assistant."""
+    """Demande l'installation du paquet disponible ; renvoie la raison d'un refus, ou None."""
     global ota_progress
     with ota_lock:
         state = get_gateway_state()
         installed = state.get("fw_version")
         if "requested_version" in state:
             log(f"Installation de {state['requested_version']} deja demandee")
-            return
+            return None
         if ota_package is None:
             refusal = "aucun paquet disponible"
         elif installed is None:
@@ -590,6 +594,92 @@ def request_install():
                 last_result=f"{version} : installation demandée, en attente de la passerelle",
             )
         publish_firmware_state(mqtt_client)
+        return refusal
+
+
+# ---------------- Actions de la page de l'add-on ----------------
+PAGE_PACKAGE = "page.ota"   # un seul paquet depose par la page : le suivant le remplace
+
+
+class ActionRefused(Exception):
+    """Action impossible ; le message est affiche a l'utilisateur."""
+
+
+def _refuse_while_installing():
+    requested = get_gateway_state().get("requested_version")
+    if requested:
+        raise ActionRefused(f"Installation de {requested} en cours : l'annuler d'abord")
+
+
+def save_uploaded_package(data: bytes):
+    """Verifie puis enregistre le paquet envoye par la page."""
+    try:
+        package = parse_ota_package(PAGE_PACKAGE, data)
+    except InvalidPackage as e:
+        raise ActionRefused(f"Fichier refusé : {e}. Choisir le fichier .ota créé par paquet_ota.py.")
+    with _scan_lock, ota_lock:
+        _refuse_while_installing()
+        installed = get_gateway_state().get("fw_version")
+        if installed and version_key(package.version) <= version_key(installed):
+            raise ActionRefused(f"Version {package.version} refusée : la passerelle a déjà la "
+                                f"{installed}. Augmenter FIRMWARE_VERSION, recompiler et signer.")
+        # Ecrit a cote puis renomme : jamais de fichier a moitie copie sous le nom final.
+        path = os.path.join(OTA_DIR, PAGE_PACKAGE)
+        try:
+            with open(path + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            log(f"Enregistrement de {path} impossible : {e.strerror}")
+            raise ActionRefused(f"Enregistrement impossible : {e.strerror}")
+    log(f"Paquet {package.version} ({package.board}) depose depuis la page")
+    scan_ota_dir()
+
+
+def cancel_install():
+    global ota_progress
+    with ota_lock:
+        requested = get_gateway_state().get("requested_version")
+        if not requested:
+            raise ActionRefused("Aucune installation en cours")
+        ota_progress = None
+        log(f"Installation de {requested} annulee depuis la page")
+        set_gateway_state(requested_version=None, last_result=f"{requested} : installation annulée")
+        publish_firmware_state(mqtt_client)
+
+
+def delete_package():
+    with _scan_lock, ota_lock:
+        _refuse_while_installing()
+        if ota_package is None:
+            raise ActionRefused("Aucun paquet à supprimer")
+        try:
+            os.remove(os.path.join(OTA_DIR, ota_package.name))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise ActionRefused(f"Suppression impossible : {e.strerror}")
+        log(f"Paquet {ota_package.name!r} supprime depuis la page")
+    scan_ota_dir()
+
+
+def get_page_state() -> dict:
+    """Etat affiche par la page (dates en ISO 8601, converties par le navigateur)."""
+    with db() as conn:
+        last_report = conn.execute(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', MAX(updated_at)) FROM battery_state").fetchone()[0]
+    with ota_lock:
+        state = get_gateway_state()
+        installed, requested = state.get("fw_version"), state.get("requested_version")
+        package = ota_package and {
+            "version": ota_package.version, "board": ota_package.board, "size": len(ota_package.data),
+            "newer": installed is None or version_key(ota_package.version) > version_key(installed),
+        }
+        return {
+            "installed": installed, "requested": requested, "package": package,
+            "progress": ota_progress if requested else None, "last_report": last_report,
+            "last_result": state.get("last_result"), "last_result_at": state.get("last_result_at"),
+        }
 
 
 def handle_gateway_report(fw, ota_err):
@@ -985,6 +1075,72 @@ class Handler(BaseHTTPRequestHandler):
         log(f"{self.address_string()} - {fmt % args}")
 
 
+# Page de l'add-on (ingress) : Home Assistant authentifie l'utilisateur puis relaie ses
+# requetes depuis PAGE_PEER. Serveur separe du port 8000, qui est public via Cloudflare.
+PAGE_PORT = 8099                            # = ingress_port de config.yaml
+PAGE_PEER = os.environ.get("PAGE_PEER") or "172.30.32.2"
+PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
+PAGE_ACTIONS = {"/install": request_install, "/cancel": cancel_install, "/delete": delete_package}
+
+
+class PageHandler(Handler):
+    def _check_peer(self):
+        if self.client_address[0] != PAGE_PEER:
+            log(f"Page refusee a {self.client_address[0]}")
+            raise HttpError(403, "acces par Home Assistant seulement")
+
+    def _handle_get(self):
+        self._check_peer()
+        if self.path == "/state":
+            self._send_json(200, get_page_state())
+        elif self.path == "/":
+            with open(PAGE_PATH, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            raise HttpError(404, "not found")
+
+    def _handle_post(self):
+        self._check_peer()
+        # Un autre site ne peut pas ajouter cet en-tete : pas d'action a l'insu de l'utilisateur.
+        if self.headers.get("X-Requested-With") != "battery-backend":
+            raise HttpError(403, "requete refusee")
+        try:
+            if self.path == "/package":
+                save_uploaded_package(self._read_package())
+            elif self.path in PAGE_ACTIONS:
+                refusal = PAGE_ACTIONS[self.path]()
+                if refusal:
+                    raise ActionRefused(f"Installation refusée : {refusal}")
+            else:
+                raise HttpError(404, "not found")
+        except ActionRefused as e:
+            raise HttpError(409, str(e))
+        self._send_json(200, get_page_state())
+
+    def _read_package(self) -> bytes:
+        max_size = OTA_HEADER.size + MAX_OTA_IMAGE_SIZE
+        length = self.headers.get("Content-Length") or ""
+        if not re.fullmatch(r"[0-9]{1,10}", length):
+            raise HttpError(411, "taille du fichier inconnue")
+        if int(length) > max_size:
+            self.close_connection = True
+            raise HttpError(413, f"Fichier trop grand (max {max_size} octets)")
+        data = self.rfile.read(int(length))
+        if len(data) != int(length):
+            raise HttpError(400, "Envoi incomplet, recommencer")
+        return data
+
+    def log_request(self, code="-", size="-"):
+        pass   # la page se rafraichit toute seule : les actions sont journalisees ailleurs
+
+
 class BackendHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer qui borne le nombre de connexions traitees en parallele."""
 
@@ -1014,6 +1170,10 @@ class BackendHTTPServer(ThreadingHTTPServer):
 
 def make_server(host="0.0.0.0", port=HTTP_PORT, **kwargs):
     return BackendHTTPServer((host, port), Handler, **kwargs)
+
+
+def make_page_server(host="0.0.0.0", port=PAGE_PORT):
+    return BackendHTTPServer((host, port), PageHandler)
 
 
 def check_api_key():
@@ -1078,6 +1238,8 @@ def main():
     start_mqtt()
 
     server = make_server()
+    page_server = make_page_server()
+    threading.Thread(target=page_server.serve_forever, daemon=True).start()
 
     def request_stop(signum, frame):
         log("Arret demande, fermeture propre...")
@@ -1092,6 +1254,8 @@ def main():
         server.serve_forever()
     finally:
         server.server_close()
+        page_server.shutdown()
+        page_server.server_close()
         stop_mqtt()
         log("Serveur arrete")
 

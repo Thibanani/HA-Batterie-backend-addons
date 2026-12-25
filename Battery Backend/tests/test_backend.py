@@ -968,5 +968,119 @@ class FirmwareRequestTests(OtaTestCase):
             self.assertEqual(self.request("GET", path, headers={"X-API-Key": API_KEY})[0], 404)
 
 
+class PageTests(OtaTestCase):
+    """Page de l'add-on (ingress) : depot du paquet, installation, annulation."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, main, "PAGE_PEER", main.PAGE_PEER)
+        main.PAGE_PEER = "127.0.0.1"
+        server = main.make_page_server("127.0.0.1", 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.page_port = server.server_address[1]
+
+    def page(self, method, path, body=None, headers=None):
+        api_port, self.port = self.port, self.page_port
+        try:
+            if headers is None:
+                headers = {"X-Requested-With": "battery-backend"}
+            with contextlib.redirect_stdout(io.StringIO()):
+                return self.request(method, path, body=body, headers=headers)[:2]
+        finally:
+            self.port = api_port
+
+    def test_page_is_served(self):
+        status, body = self.page("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<!DOCTYPE html>", body)
+
+    def test_only_home_assistant_can_reach_the_page(self):
+        main.PAGE_PEER = "172.30.32.2"
+        for method, path in (("GET", "/"), ("GET", "/state"), ("POST", "/package"), ("POST", "/install")):
+            self.assertEqual(self.page(method, path, body=b"x" if method == "POST" else None)[0], 403)
+
+    def test_page_is_not_on_the_public_port(self):
+        self.assertEqual(self.request("GET", "/")[0], 404)
+        self.assertEqual(self.request("GET", "/state")[0], 404)
+        for path in ("/package", "/install", "/cancel", "/delete"):
+            self.assertEqual(self.request("POST", path, headers={"X-API-Key": API_KEY})[0], 404)
+
+    def test_action_without_the_page_header_is_refused(self):
+        self.report(fw="1.0.0")
+        self.assertEqual(self.page("POST", "/package", make_package(), headers={})[0], 403)
+        self.assertIsNone(self.available())
+
+    def test_upload_then_install(self):
+        self.report(fw="1.0.0")
+        data = make_package()
+        status, state = self.page("POST", "/package", data)
+        self.assertEqual(status, 200, state)
+        self.assertEqual(state["package"], {"version": "1.1.0", "board": "lilygo", "size": len(data), "newer": True})
+        self.assertEqual((state["installed"], state["requested"]), ("1.0.0", None))
+        self.assertEqual(os.listdir(self.dir), [main.PAGE_PACKAGE])  # pas de fichier temporaire
+        status, state = self.page("POST", "/install")
+        self.assertEqual((status, state["requested"], state["progress"]), (200, "1.1.0", None))
+        self.assertIn("firmware", self.report(fw="1.0.0"))
+        self.assertEqual(self.block("1.1.0", 0, 160)[1], data[:160])
+        self.report(fw="1.1.0")
+        state = self.page("GET", "/state")[1]
+        self.assertEqual((state["installed"], state["requested"]), ("1.1.0", None))
+        self.assertFalse(state["package"]["newer"])
+        self.assertEqual(state["last_result"], "1.1.0 : mise à jour réussie")
+        self.assertRegex(state["last_report"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_new_upload_replaces_the_previous_one(self):
+        self.report(fw="1.0.0")
+        self.page("POST", "/package", make_package("1.3.0"))
+        self.page("POST", "/package", make_package("1.2.0"))
+        self.assertEqual(self.available(), "1.2.0")
+
+    def test_bad_uploads_are_refused(self):
+        self.report(fw="1.1.0")
+        cases = {b"MZ" + b"x" * 500: "paquet de mise à jour", make_package()[:-1]: "taille incorrecte",
+                 make_package("1.1.0"): "déjà la 1.1.0", make_package("1.0.9"): "déjà la 1.1.0"}
+        for data, reason in cases.items():
+            status, payload = self.page("POST", "/package", data)
+            self.assertEqual(status, 409)
+            self.assertIn(reason, payload["error"])
+        too_big = {"X-Requested-With": "battery-backend", "Content-Length": str(main.MAX_OTA_IMAGE_SIZE + 161)}
+        self.assertEqual(self.page("POST", "/package", b"", headers=too_big)[0], 413)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_unwritable_folder_is_reported(self):
+        main.OTA_DIR = os.path.join(self.dir, "absent")
+        status, payload = self.page("POST", "/package", make_package())
+        self.assertEqual(status, 409)
+        self.assertIn("Enregistrement impossible", payload["error"])
+
+    def test_install_needs_a_known_version(self):
+        self.page("POST", "/package", make_package())
+        status, payload = self.page("POST", "/install")
+        self.assertEqual(status, 409)
+        self.assertIn("inconnue", payload["error"])
+
+    def test_cancel_keeps_the_package(self):
+        self.ready()
+        status, state = self.page("POST", "/cancel")
+        self.assertEqual((status, state["requested"], state["package"]["version"]), (200, None, "1.1.0"))
+        self.assertEqual(self.report(fw="1.0.0"), {"commands": []})
+        self.assertEqual(self.block("1.1.0", 0, 160)[0], 404)
+        self.assertEqual(self.page("POST", "/cancel")[0], 409)
+
+    def test_nothing_changes_during_an_installation(self):
+        self.ready()
+        self.assertEqual(self.page("POST", "/package", make_package("1.2.0"))[0], 409)
+        self.assertEqual(self.page("POST", "/delete")[0], 409)
+        self.assertEqual((self.requested(), self.available()), ("1.1.0", "1.1.0"))
+
+    def test_delete(self):
+        self.page("POST", "/package", make_package())
+        status, state = self.page("POST", "/delete")
+        self.assertEqual((status, state["package"], os.listdir(self.dir)), (200, None, []))
+        self.assertEqual(self.page("POST", "/delete")[0], 409)
+
+
 if __name__ == "__main__":
     unittest.main()

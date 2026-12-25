@@ -8,7 +8,7 @@ puis copier la ligne affichee dans include/secrets.h et televerser ce firmware p
 A chaque nouvelle version (FIRMWARE_VERSION dans src/version.h) :
     pio run -e lilygo-release
     python tools/paquet_ota.py signer .pio/build/lilygo-release/firmware.bin
-puis deposer passerelle-X.Y.Z.ota dans le dossier de l'add-on.
+puis deposer passerelle-X.Y.Z.ota sur la page de l'add-on.
 
 Necessite Python 3 et le paquet "cryptography" (pip install cryptography).
 """

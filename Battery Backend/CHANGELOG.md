@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+- Nouvelle page de l'add-on (bouton « Ouvrir l'interface web », ou menu de gauche en activant
+  « Afficher dans la barre latérale ») : choisir le fichier `.ota`, l'installer, suivre la progression, annuler.
+  Plus besoin de Samba ni de File editor.
+- La page est réservée aux administrateurs de Home Assistant et n'est pas accessible par
+  l'adresse publique de l'add-on.
+- Le dossier de l'add-on devient accessible en écriture, pour y enregistrer le fichier déposé. Y copier un
+  paquet à la main fonctionne toujours.
+
 ## 1.2.0
 
 ### Mise à jour à distance de la passerelle
