@@ -11,6 +11,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -237,7 +239,19 @@ class HttpHardeningTests(BackendTestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             main.log("ligne\nFAUSSE LIGNE\x1b[31m")
-        self.assertEqual(out.getvalue(), "ligne\\x0aFAUSSE LIGNE\\x1b[31m\n")
+        self.assertTrue(out.getvalue().endswith("] ligne\\x0aFAUSSE LIGNE\\x1b[31m\n"))
+        self.assertEqual(out.getvalue().count("\n"), 1)
+
+    def test_log_lines_are_timestamped(self):
+        out = io.StringIO()
+        before = datetime.now().replace(microsecond=0)
+        with contextlib.redirect_stdout(out):
+            main.log("MQTT connecte")
+        after = datetime.now()
+        match = re.fullmatch(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] MQTT connecte\n", out.getvalue())
+        self.assertIsNotNone(match, out.getvalue())
+        logged = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+        self.assertTrue(before <= logged <= after)
 
 
 class SlowClientTests(unittest.TestCase):

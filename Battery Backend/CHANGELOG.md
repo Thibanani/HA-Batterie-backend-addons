@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.2
+
+- Chaque message du journal commence par la date et l'heure locale de Home Assistant,
+  par exemple `[2026-12-25 14:32:10] MQTT connecte`.
+
 ## 1.1.1
 
 - `sensor_expire_after` passe à 10800 s (3 h) par défaut : la passerelle ne remonte plus

@@ -43,7 +43,7 @@ confirmation. Latence = durée du cycle de veille.
 ```
 HA-Batterie-backend-addons/
 ├── repository.yaml                  # déclaration du dépôt d'add-ons HA
-├── Battery Backend/                 # add-on Home Assistant (version 1.1.1)
+├── Battery Backend/                 # add-on Home Assistant (version 1.1.2)
 │   ├── config.yaml                  # options api_key / sensor_expire_after / batteries, watchdog
 │   ├── build.yaml                   # images de base python 3.12 alpine (aarch64, amd64)
 │   ├── Dockerfile / run.sh          # run.sh exporte API_KEY, SENSOR_EXPIRE_AFTER, MQTT_*, DB_PATH
@@ -96,7 +96,7 @@ HA-Batterie-backend-addons/
   - `GET /status` (clé `X-API-Key`) → dernier état de chaque batterie.
   - `GET /health` (public) → `{"status": "ok"}`, utilisé par le watchdog du Supervisor.
 - Serveur : `BackendHTTPServer` (16 connexions max), timeout de socket 15 s, corps ≤ 4 Ko,
-  en-tête `Server: BatteryBackend`, logs échappés (`log()`).
+  en-tête `Server: BatteryBackend`, logs horodatés (heure locale) et échappés (`log()`).
 - MQTT : `connect_async` + reconnexion automatique, callbacks protégés (`@mqtt_callback`),
   LWT `battery_backend/status` (`online` / `offline`), arrêt propre sur SIGTERM.
 - MQTT Discovery, par batterie `name` :

@@ -25,6 +25,7 @@ import sqlite3
 import threading
 import traceback
 from contextlib import contextmanager
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import paho.mqtt.client as mqtt
@@ -80,7 +81,9 @@ _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in [*range(32), 127]}
 
 
 def log(message: str):
-    print(message.translate(_LOG_ESCAPES), flush=True)
+    # Heure locale de Home Assistant : le Supervisor transmet son fuseau dans TZ.
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{timestamp}] {message.translate(_LOG_ESCAPES)}", flush=True)
 
 
 # ---------------- Batteries (option "batteries" de l'add-on) ----------------
@@ -378,6 +381,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{self.client_address[0]} : connexion trop lente ou interrompue")
             self.close_connection = True
         except Exception:
+            log("Erreur interne pendant le traitement d'une requete :")
             traceback.print_exc()
             self._send_json(500, {"error": "erreur interne"})
 
