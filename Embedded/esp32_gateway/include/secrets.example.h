@@ -33,6 +33,16 @@
 // a Home Assistant le nom et l'adresse des appareils Victron qu'elle entend.
 #define SECRET_MPPT_ADDRESS ""
 
+// Smart BatteryProtect Victron : son propre code PIN Bluetooth, ecrit comme celui du MPPT
+// (SANS zero au debut : 012345 s'ecrit 12345, et 000000 s'ecrit 0).
+#define SECRET_PROTECT_PIN 0
+
+// Adresse Bluetooth du BatteryProtect. Vide : aucune connexion, mais le nom et l'adresse des
+// appareils Victron entendus sont envoyes a Home Assistant.
+// Le 12 V de la passerelle doit etre pris AVANT le BatteryProtect (cote batteries) : sur sa
+// sortie, une coupure eteindrait la passerelle et plus rien ne pourrait la rallumer a distance.
+#define SECRET_PROTECT_ADDRESS ""
+
 // Batteries : { adresse Bluetooth en MAJUSCULES, type d'adresse, identifiant }.
 // L'identifiant est l'"id" de la batterie dans l'option "batteries" de l'add-on.
 // Une ligne par batterie, 4 au plus. Chaque ligne sauf la derniere finit par ", \" sans

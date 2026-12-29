@@ -46,6 +46,13 @@ int main() {
     assert(!p.complete());
     delete[] cut;
   }
+  // Le mode seul (cas d'un BatteryProtect lu a la place du MPPT) n'autorise pas d'ecriture.
+  assert(v.isCharger());
+  const uint8_t other[] = { 8, 0, 0x19, 0x02, 0x00, 0x41, 3, 8, 0, 0x19, 0x02, 0x01, 0x41, 0 };
+  MpptReading o;
+  r = { other, sizeof(other), 0 };
+  while (vicNext(r, m)) vicApply(m, o);
+  assert(o.answered() && !o.isCharger());
   // "Non disponible" et mauvaise taille ignores.
   const uint8_t na[] = { 8, 3, 0x19, 0xED, 0xBB, 0x42, 0xFF, 0xFF, 8, 3, 0x19, 0xED, 0xD5, 0x41, 1 };
   MpptReading q;

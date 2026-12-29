@@ -43,7 +43,7 @@ confirmation. Latence = durée du cycle de veille.
 ```
 HA-Batterie-backend-addons/
 ├── repository.yaml                  # déclaration du dépôt d'add-ons HA
-├── Battery Backend/                 # add-on Home Assistant (version 1.5.0)
+├── Battery Backend/                 # add-on Home Assistant (version 1.6.0)
 │   ├── config.yaml                  # options api_key / sensor_expire_after / batteries, watchdog
 │   ├── build.yaml                   # images de base python 3.12 alpine (aarch64, amd64)
 │   ├── Dockerfile / run.sh          # run.sh exporte API_KEY, SENSOR_EXPIRE_AFTER, MQTT_*, DB_PATH
@@ -61,6 +61,9 @@ HA-Batterie-backend-addons/
     │   └── src/
     │       ├── main.cpp             # cycle complet, watchdog, deep sleep
     │       ├── ble_battery.h/.cpp   # dialogue BLE avec le BMS (lecture, commande, validation)
+    │       ├── victron_ble.h/.cpp   # session Bluetooth Victron (protocole : victron_protocol.h)
+    │       ├── mppt.h/.cpp          # MPPT SmartSolar
+    │       ├── battery_protect.h/.cpp # Smart BatteryProtect
     │       ├── network.h            # interface de la liaison internet (transport TCP)
     │       ├── network_gsm.cpp      # LTE-M : PMU, modem SIM7080G (TinyGSM), APN, extinction
     │       ├── network_wifi.cpp     # WiFi (banc de test, envs esp32dev-*)
@@ -260,6 +263,10 @@ Sécurité dépôt :
    reprise de session TLS, espacement des essais après des échecs réseau.
 4. Valider les offsets BMS sur la vraie batterie.
 5. MPPT Victron SmartSolar 100/20 en Bluetooth (mesures + arrêt du chargeur)  : **code fait**
-   (passerelle 1.1.0, add-on 1.5.0, `ARCHITECTURE.md` §9), **pas encore testé sur le MPPT**.
+   (passerelle 1.1.0, add-on 1.5.0, `ARCHITECTURE.md` §9), **lecture validée sur le MPPT
+   le 29/12/2026**, arrêt et remise en marche pas encore essayés.
    Protocole GATT non officiel.
-6. Plus tard : position GNSS, mesures PMU AXP2101 (solaire, batterie de secours).
+6. Smart BatteryProtect Victron 100 A en Bluetooth (état + commande de la sortie) : **code fait**
+   (passerelle 1.2.0, add-on 1.6.0, `ARCHITECTURE.md` §10), **pas encore testé sur l'appareil**.
+   La session Bluetooth du MPPT a été déplacée dans `victron_ble.cpp` : revérifier sa lecture.
+7. Plus tard : position GNSS, mesures PMU AXP2101 (solaire, batterie de secours).
