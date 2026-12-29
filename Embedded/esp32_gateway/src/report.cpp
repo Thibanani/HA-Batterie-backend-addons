@@ -222,6 +222,7 @@ static bool postVictron(const char* path, const JsonDocument &doc, const char* o
 static void setError(JsonDocument &doc, const VictronResult &r) {
   if (r.error[0]) doc["error"] = r.error;
   if (r.seen[0])  doc["seen"]  = (const char*)r.seen;
+  if (r.error[0] && r.detail[0]) doc["detail"] = (const char*)r.detail;
 }
 
 static void setNumber(JsonDocument &doc, const char* key, bool known, float value) {

@@ -26,6 +26,8 @@ static const uint8_t VIC_INIT_1[] = { 0xFA, 0x80, 0xFF };
 static const uint8_t VIC_INIT_2[] = { 0xF9, 0x80 };   // autorise l'appareil a envoyer 128 paquets
 
 // ---------------- Operations ----------------
+static const uint8_t VIC_OP_DEVICES   = 1;   // demande la liste des instances
+static const uint8_t VIC_OP_DEV_LIST  = 2;   // reponse : tableau, ignore
 static const uint8_t VIC_OP_SUBSCRIBE = 3;
 static const uint8_t VIC_OP_GET       = 5;
 static const uint8_t VIC_OP_SET       = 6;
@@ -97,6 +99,26 @@ inline bool vicHead(VicReader &r, uint8_t major, uint32_t &value) {
   return true;
 }
 
+// Passe une valeur CBOR complete (entier, octets, texte, tableau), 4 niveaux au plus.
+inline bool vicSkip(VicReader &r, int depth = 0) {
+  if (depth > 4 || r.pos >= r.len) return false;
+  if (r.d[r.pos] == 0x9F) {               // tableau de longueur indefinie, termine par 0xFF
+    r.pos++;
+    while (r.pos < r.len && r.d[r.pos] != 0xFF) if (!vicSkip(r, depth + 1)) return false;
+    if (r.pos >= r.len) return false;
+    r.pos++;
+    return true;
+  }
+  uint8_t major = r.d[r.pos] >> 5;
+  uint32_t n;
+  if (major > 4 || !vicHead(r, major, n)) return false;
+  if (major <= 1) return true;
+  if (n > r.len - r.pos) return false;
+  if (major < 4) { r.pos += n; return true; }
+  while (n--) if (!vicSkip(r, depth + 1)) return false;
+  return true;
+}
+
 struct VicMessage {
   uint8_t        op;
   uint32_t       instance;
@@ -113,6 +135,11 @@ inline bool vicNext(VicReader &r, VicMessage &m) {
   uint32_t op, n;
   m = VicMessage();
   if (!vicHead(r, 0, op)) return false;
+  while (op == VIC_OP_DEV_LIST) {
+    if (!vicSkip(r)) { r.pos = start; return false; }
+    start = r.pos;
+    if (!vicHead(r, 0, op)) return false;
+  }
   m.op = (uint8_t)op;
   if (op == VIC_OP_VALUE) {
     if (vicHead(r, 0, m.instance) && vicHead(r, 0, m.reg) && vicHead(r, 2, n) && r.len - r.pos >= n) {

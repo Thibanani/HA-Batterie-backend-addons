@@ -77,6 +77,7 @@ static const float    MAX_CURRENT_A          = 1000.0f; // identiques a celles d
 static const uint32_t VICTRON_SCAN_MS            = 5000;
 static const uint32_t VICTRON_CONNECT_TIMEOUT_MS = 8000;
 static const uint32_t VICTRON_REPLY_TIMEOUT_MS   = 4000;
+static const uint32_t VICTRON_REGISTER_TIMEOUT_MS = 2000; // reponse a la demande d'un seul registre
 static const uint32_t VICTRON_STEP_DELAY_MS      = 300;   // pause entre les ecritures d'ouverture
 static const uint32_t VICTRON_AFTER_COMMAND_MS   = 2000;  // reaction de l'appareil avant la relecture
 // Remise en marche du BatteryProtect : attente de la sortie (reconnexion du mode Li-ion : 30 s).

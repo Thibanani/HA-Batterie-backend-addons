@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1
+
+- Quand la lecture d'un appareil Victron échoue, le journal indique entre crochets les étapes du
+  dialogue Bluetooth, pour diagnostiquer à distance (passerelle 1.2.1 ou plus).
+
 ## 1.6.0
 
 - Smart BatteryProtect Victron, lu en Bluetooth par la passerelle (firmware 1.2.0 ou plus requis) : nouvel

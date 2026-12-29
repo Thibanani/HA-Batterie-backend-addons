@@ -19,6 +19,7 @@ static const VictronDevice DEVICE = {
   INSTANCES, sizeof(INSTANCES) / sizeof(INSTANCES[0]),
   REGS, sizeof(REGS) / sizeof(REGS[0]),
   &g_pinRejected,
+  false,
 };
 
 static void logResult(const MpptResult &r) {

@@ -43,7 +43,7 @@ confirmation. Latence = durée du cycle de veille.
 ```
 HA-Batterie-backend-addons/
 ├── repository.yaml                  # déclaration du dépôt d'add-ons HA
-├── Battery Backend/                 # add-on Home Assistant (version 1.6.0)
+├── Battery Backend/                 # add-on Home Assistant (version 1.6.1)
 │   ├── config.yaml                  # options api_key / sensor_expire_after / batteries, watchdog
 │   ├── build.yaml                   # images de base python 3.12 alpine (aarch64, amd64)
 │   ├── Dockerfile / run.sh          # run.sh exporte API_KEY, SENSOR_EXPIRE_AFTER, MQTT_*, DB_PATH
@@ -267,6 +267,7 @@ Sécurité dépôt :
    le 29/12/2026**, arrêt et remise en marche pas encore essayés.
    Protocole GATT non officiel.
 6. Smart BatteryProtect Victron 100 A en Bluetooth (état + commande de la sortie) : **code fait**
-   (passerelle 1.2.0, add-on 1.6.0, `ARCHITECTURE.md` §10), **pas encore testé sur l'appareil**.
+   (passerelle 1.2.0, add-on 1.6.0, `ARCHITECTURE.md` §10), connexion et PIN acceptés
+   par le vrai appareil, **lecture corrigée en 1.2.1, à valider**.
    La session Bluetooth du MPPT a été déplacée dans `victron_ble.cpp` : revérifier sa lecture.
 7. Plus tard : position GNSS, mesures PMU AXP2101 (solaire, batterie de secours).

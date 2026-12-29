@@ -402,7 +402,7 @@ def publish_victron_link(device: str, sensor_topic: str, errors: dict, report: d
         link = errors.get(report["error"], f"Échec ({report['error']})")
         if report["seen"]:
             link += f". Victron à portée : {report['seen']}"
-        log(f"{device} : {link}")
+        log(f"{device} : {link}" + (f" [{report['detail']}]" if report["detail"] else ""))
     mqtt_client.publish(f"{sensor_topic}_link/state", link[:250], retain=True)
 
 
@@ -1197,7 +1197,10 @@ def _parse_victron_report(data, device: str, states: tuple, measures: tuple) -> 
         raise InvalidReport("error invalide")
     if not isinstance(seen, str) or len(seen) > 200 or not seen.isprintable():
         raise InvalidReport("seen invalide")
-    report = {"error": error, "seen": seen, **{key: data.get(key) for key in states}}
+    detail = data.get("detail")   # aide au diagnostic : jamais une raison de refuser
+    if not isinstance(detail, str) or len(detail) > 250 or not detail.isprintable():
+        detail = ""
+    report = {"error": error, "seen": seen, "detail": detail, **{key: data.get(key) for key in states}}
     if all(report[key] is None for key in states):
         if error is None:
             raise InvalidReport(f"{' et '.join(states)} ou error attendu")

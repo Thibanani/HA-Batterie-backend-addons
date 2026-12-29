@@ -18,6 +18,7 @@ static const VictronDevice DEVICE = {
   INSTANCES, sizeof(INSTANCES) / sizeof(INSTANCES[0]),
   REGS, sizeof(REGS) / sizeof(REGS[0]),
   &g_pinRejected,
+  true,
 };
 
 typedef ReadingSink<ProtectReading> ProtectSink;

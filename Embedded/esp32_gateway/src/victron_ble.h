@@ -18,6 +18,11 @@ struct VictronDevice {
   const uint16_t* regs;            // registres d'une lecture complete
   uint8_t         regCount;        // VICTRON_MAX_REGS au plus
   bool*           pinRejected;     // en memoire RTC, propre a l'appareil
+  // Ouverture stricte (BatteryProtect), dans l'ordre du projet victron-lorable-remote :
+  // caracteristique de controle lue AVANT les abonnements, attente du premier credit d'envoi,
+  // credits de reception rendus, un registre par demande. Le MPPT, valide sur le vrai
+  // materiel sans cela, garde son ouverture.
+  bool            strict;
 };
 static const uint8_t VICTRON_MAX_REGS = 23;   // limite de vicGet()
 
@@ -30,7 +35,11 @@ struct VictronResult {
   // not_configured, not_found, connect, pin, pairing, service, no_answer, unchanged, model.
   const char* error;
   char        seen[128];           // appareils Victron entendus, si l'adresse n'a pas ete trouvee
-  VictronResult() : error("") { seen[0] = '\0'; }
+  // En cas d'echec : etapes et debut des paquets recus, "<etape><dixiemes de s>:<hexa>", pour
+  // comprendre a distance. Etapes : S appairage reussi, I controle lu, N abonnements faits,
+  // C paquet de controle, D donnees, E code d'erreur NimBLE. Jamais le code PIN.
+  char        detail[200];
+  VictronResult() : error("") { seen[0] = detail[0] = '\0'; }
 };
 
 // Destination des valeurs recues.
