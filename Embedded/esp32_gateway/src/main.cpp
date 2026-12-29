@@ -10,7 +10,8 @@
  *      relecture du statut pour verifier, puis nouveau rapport de
  *      confirmation (Home Assistant se met a jour sans attendre le cycle suivant)
  *   4. MPPT Victron : POST /mppt, puis arret / remise en marche du chargeur si demande
- *   5. si le serveur demande une mise a jour : telechargement et installation (ota.h)
+ *   5. BatteryProtect Victron : POST /protect, puis coupure / remise en marche de la sortie si demande
+ *   6. si le serveur demande une mise a jour : telechargement et installation (ota.h)
  *
  * Organisation du code (src/) :
  *   config.h/.cpp       reglages, reseau, serveur, liste des batteries (A PERSONNALISER)
@@ -18,6 +19,9 @@
  *   debug.h             macros de traces serie (mode debug / release)
  *   ble_battery.h/.cpp  dialogue Bluetooth avec le BMS
  *   mppt.h/.cpp         dialogue Bluetooth avec le MPPT Victron
+ *   battery_protect.h/.cpp  dialogue Bluetooth avec le Smart BatteryProtect Victron
+ *   victron_ble.h/.cpp  session Bluetooth commune aux appareils Victron
+ *   victron_protocol.h  messages et registres Victron (sans Arduino, teste sur PC)
  *   network.h           liaison internet (transport TCP), une implementation par
  *                       transport : network_gsm.cpp (LTE-M), network_wifi.cpp (banc)
  *   report.h/.cpp       echanges HTTPS avec le serveur (communs a tous les transports)
@@ -38,6 +42,7 @@
 #include <esp_task_wdt.h>
 #include "ble_battery.h"
 #include "mppt.h"
+#include "battery_protect.h"
 #include "debug.h"
 #include "network.h"
 #include "report.h"
@@ -94,23 +99,28 @@ static uint32_t heartbeatCycles() {
   return n > 0 ? n : 1;
 }
 
-// ---------------- MPPT ----------------
-// Envoie le resultat, applique la commande eventuelle et la confirme. Renvoie false si une
-// commande a ete appliquee sans que le serveur en ait recu le resultat.
-static bool exchangeMppt() {
-  MpptResult result = readMppt();
+// ---------------- Appareils Victron ----------------
+// Lit l'appareil, envoie le resultat, applique la commande eventuelle et la confirme.
+// Renvoie false si une commande a ete appliquee sans que le serveur en ait recu le resultat.
+template <class Result>
+static bool exchangeVictron(Result (*read)(), Result (*apply)(VictronCmd),
+                            bool (*post)(const Result&, VictronCmd&)) {
+  Result result = read();
   bool confirmed = true;
   for (int round = 0; round < MAX_ROUNDS; round++) {
-    ChargerCmd cmd = ChargerCmd::None;
-    if (!postMppt(result, cmd)) return confirmed;
+    VictronCmd cmd = VictronCmd::None;
+    if (!post(result, cmd)) return confirmed;
     confirmed = true;
     esp_task_wdt_reset();                  // rapport accepte : cycle non bloque
-    if (cmd == ChargerCmd::None) break;    // le serveur garde la commande tant qu'elle n'est pas confirmee
-    result = applyCharger(cmd);
+    if (cmd == VictronCmd::None) break;    // le serveur garde la commande tant qu'elle n'est pas confirmee
+    result = apply(cmd);
     confirmed = false;
   }
   return confirmed;
 }
+
+static bool exchangeMppt()    { return exchangeVictron(readMppt, applyCharger, postMppt); }
+static bool exchangeProtect() { return exchangeVictron(readProtect, applyProtect, postProtect); }
 
 // ---------------- Cycle complet ----------------
 // Renvoie true si au moins un rapport a ete accepte par le serveur.
@@ -179,14 +189,19 @@ static bool runCycle() {
   }
   if (anySent) g_cyclesSinceReport = 0;
 
-  // 4. MPPT, seulement si un rapport est parti : ses valeurs changent sans cesse au soleil,
-  // il ne declenche jamais d'envoi a lui seul. Lu apres les rapports des batteries, qu'un
-  // blocage de ce code ne doit pas empecher. Pas a l'essai d'une nouvelle version : si elle etait remplacee par l'ancienne
-  // juste apres un arret du chargeur, plus rien ne pourrait le relancer a distance.
+  // 4 et 5. MPPT puis BatteryProtect, seulement si un rapport est parti : ils ne declenchent
+  // jamais d'envoi a eux seuls (les valeurs du MPPT changent sans cesse au soleil). Lus apres
+  // les rapports des batteries, qu'un blocage de ce code ne doit pas empecher. Pas a l'essai
+  // d'une nouvelle version : si elle etait remplacee par l'ancienne juste apres un arret du
+  // chargeur ou de la sortie, plus rien ne pourrait les relancer a distance.
   bool unconfirmed = false;
-  if (anySent && !otaOnTrial()) unconfirmed = !exchangeMppt();
+  if (anySent && !otaOnTrial()) {
+    esp_task_wdt_reset();                  // rapport accepte : cycle non bloque
+    if (!exchangeMppt())    unconfirmed = true;
+    if (!exchangeProtect()) unconfirmed = true;
+  }
 
-  // 5. Mise a jour, en dernier : les commandes passent toujours avant.
+  // 6. Mise a jour, en dernier : les commandes passent toujours avant.
   for (size_t i = 0; i < count; i++) unconfirmed = unconfirmed || slots[i].unconfirmed;
   if (anySent && !unconfirmed) otaUpdate(firmware);
   return anySent;

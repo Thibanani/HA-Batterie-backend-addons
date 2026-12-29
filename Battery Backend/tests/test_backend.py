@@ -372,6 +372,17 @@ class MqttCallbackTests(BackendTestCase):
         self.assertEqual(len(configs), 5 * len(main.BATTERIES) + 2)
 
 
+def gateway_error_codes(device_file):
+    """Codes d'erreur que la passerelle peut envoyer, releves dans son code source."""
+    folder = Path(__file__).resolve().parents[2] / "Embedded/esp32_gateway/src"
+    codes = set()
+    for name in ("victron_ble.cpp", device_file):
+        for line in (folder / name).read_text(encoding="utf-8").splitlines():
+            if re.search(r"\breturn\b|\berror = ", line):
+                codes.update(re.findall(r'"([a-z_]+)"', line))
+    return codes
+
+
 class MpptTests(BackendTestCase):
     SENSOR = "homeassistant/sensor/victron_mppt"
     SWITCH = "homeassistant/switch/victron_mppt_charger"
@@ -451,9 +462,7 @@ class MpptTests(BackendTestCase):
         self.assertEqual(state["battery_v"], 13.4)
 
     def test_every_gateway_error_has_a_text(self):
-        source = (Path(__file__).resolve().parents[2] / "Embedded/esp32_gateway/src/mppt.h").read_text()
-        codes = re.search(r"de l'add-on\) :(.*?)\.\n", source, re.S).group(1)
-        self.assertEqual(set(re.findall(r"[a-z_]+", codes)), set(main.MPPT_ERRORS))
+        self.assertEqual(gateway_error_codes("mppt.cpp"), set(main.MPPT_ERRORS))
 
     def test_invalid_reports_are_refused(self):
         for report in [{}, [], {"charger_off": 1}, {"error": "X" * 30}, {"error": "a", "seen": "\n"}]:
@@ -461,6 +470,211 @@ class MpptTests(BackendTestCase):
                 self.assertEqual(self.post_mppt(report)[0], 400)
         self.assertEqual(self.post_mppt(self.READING, key="fausse")[0], 401)
         self.assertEqual(self.mqtt.published, [])
+
+
+class ProtectTests(BackendTestCase):
+    SENSOR = "homeassistant/sensor/victron_protect"
+    POWERED = "homeassistant/binary_sensor/victron_protect_powered"
+    SWITCH = "homeassistant/switch/victron_protect_output"
+    READING = {"switch_on": True, "output_on": True, "input_v": 13.4, "output_v": 13.38,
+               "off_reason": 0}
+    OFF = {**READING, "switch_on": False, "output_on": False, "output_v": 0, "off_reason": 4}
+
+    def post(self, report, path="/protect", key=API_KEY):
+        headers = {} if key is None else {"X-API-Key": key}
+        with contextlib.redirect_stdout(io.StringIO()) as self.out:
+            return self.request("POST", path, report, headers)[:2]
+
+    def commands(self, report, path="/protect"):
+        status, body = self.post(report, path)
+        self.assertEqual(status, 200)
+        return body["commands"]
+
+    def last(self, topic):
+        return [(p, retain) for t, p, retain in self.mqtt.published if t == topic][-1]
+
+    def measures(self):
+        return json.loads(self.last(self.SENSOR + "/state")[0])
+
+    def switch(self, payload, retain=False, topic=SWITCH):
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_message(self.mqtt, None, FakeMessage(topic + "/set", payload, retain))
+
+    def test_key_is_required(self):
+        for key in (None, "fausse"):
+            self.assertEqual(self.post(self.READING, key=key)[0], 401)
+        self.assertEqual(self.mqtt.published, [])
+
+    def test_reading_is_published(self):
+        self.assertEqual(self.post(self.READING), (200, {"commands": []}))
+        self.assertEqual(self.measures(),
+                         {"input_v": 13.4, "output_v": 13.38, "off_reason": "Aucune"})
+        self.assertEqual(self.last(self.SENSOR + "/state")[1], False)
+        self.assertEqual(self.last(self.SWITCH + "/state"), ("ON", True))
+        self.assertEqual(self.last(self.POWERED + "/state"), ("ON", False))
+        self.assertEqual(self.last(self.SENSOR + "_link/state"), ("OK", True))
+
+    def test_optional_values_may_be_missing(self):
+        self.assertEqual(self.commands({"switch_on": False, "output_on": False, "input_v": None}), [])
+        self.assertEqual(self.measures(), {"input_v": None, "output_v": None, "off_reason": None})
+        self.assertEqual(self.last(self.SWITCH + "/state")[0], "OFF")
+        self.assertEqual(self.last(self.POWERED + "/state")[0], "OFF")
+
+    def test_off_reasons(self):
+        for reason, text in [
+            (None, None), (0, "Aucune"), (0x01, "Pas de tension d'entrée"), (0x02, "Interrupteur"),
+            (0x04, "Éteint par logiciel"), (0x08, "Commande à distance (bornes Remote)"),
+            (0x10, "Protection active"), (0x20, "Crédit épuisé"), (0x40, "BMS"),
+            (0x80, "Arrêt moteur détecté"), (0x100, "Analyse de la tension d'entrée"),
+            (0x14, "Éteint par logiciel, Protection active"),
+            (0x8000, "Inconnue (0x8000)"), (0x210, "Protection active, Inconnue (0x200)"),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(main.off_reason_text(reason), text)
+        self.assertLessEqual(len(main.off_reason_text(0xFFFFFFFF)), 250)
+
+    def test_errors_are_explained(self):
+        seen = "BatteryProtect HQ2 c0:00:00:00:00:02 -60 dBm"
+        self.post({"error": "not_found", "seen": seen})
+        link = self.last(self.SENSOR + "_link/state")[0]
+        self.assertIn("BatteryProtect introuvable", link)
+        self.assertIn(seen, link)
+        self.post({"error": "model"})
+        self.assertEqual(self.last(self.SENSOR + "_link/state")[0],
+                         "Modèle de BatteryProtect non pris en charge")
+        self.post({"error": "nouveau_code", "seen": "x" * 200})
+        link = self.last(self.SENSOR + "_link/state")[0]
+        self.assertTrue(link.startswith("Échec (nouveau_code)"))
+        self.assertLessEqual(len(link), 250)
+        topics = [t for t, _, _ in self.mqtt.published]
+        for topic in (self.SENSOR, self.POWERED, self.SWITCH):
+            self.assertNotIn(topic + "/state", topics)
+
+    def test_invalid_reports_are_refused(self):
+        for report in [{}, [], {"switch_on": True}, {"output_on": True},
+                       {"switch_on": True, "output_on": None},
+                       {"switch_on": True, "error": "unchanged"},
+                       {"switch_on": 1, "output_on": True}, {"switch_on": True, "output_on": "ON"},
+                       {**self.READING, "error": "X" * 30}, {"error": 3},
+                       {"error": "connect", "seen": "\n"}, {"error": "connect", "seen": "x" * 201}]:
+            with self.subTest(report=report):
+                self.assertEqual(self.post(report)[0], 400)
+        self.assertEqual(self.mqtt.published, [])
+
+    def test_every_gateway_error_has_a_text(self):
+        self.assertEqual(gateway_error_codes("battery_protect.cpp"), set(main.PROTECT_ERRORS))
+        self.assertEqual(set(main.PROTECT_ERRORS), set(main.MPPT_ERRORS) | {"model"})
+
+    def test_absurd_values_are_dropped_without_blocking_the_command(self):
+        self.switch(b"OFF")
+        for bad in [{"input_v": 70.1, "output_v": -1, "off_reason": 2 ** 32},
+                    {"input_v": "13", "output_v": True, "off_reason": 1.5}, {"off_reason": -1}]:
+            with self.subTest(bad=bad):
+                self.assertEqual(self.commands({**self.READING, **bad}), ["output_off"])
+                self.assertEqual([self.measures()[key] for key in bad], [None] * len(bad))
+                self.assertEqual(self.out.getvalue().count("BatteryProtect : mesure ignoree"), len(bad))
+        self.commands({**self.READING, "input_v": 70, "off_reason": 2 ** 32 - 1})
+        self.assertEqual(self.measures()["input_v"], 70)
+        self.assertIsNotNone(self.measures()["off_reason"])
+
+    def test_command_is_repeated_until_the_mode_is_read_back(self):
+        self.switch(b"OFF")
+        self.assertEqual(self.commands(self.READING), ["output_off"])
+        self.assertEqual(self.commands({"error": "connect"}), [])   # lecture ratee
+        self.assertEqual(self.commands({"error": "unchanged"}), [])  # sans lecture : gardee
+        self.assertEqual(self.commands(self.READING), ["output_off"])
+        self.assertEqual(self.commands(self.OFF), [])
+        self.assertEqual(self.commands(self.READING), [])
+        self.switch(b"ON")
+        self.assertEqual(self.commands(self.OFF), ["output_on"])
+        self.assertEqual(self.commands(self.READING), [])
+        self.assertEqual(self.commands(self.OFF), [])
+
+    def test_unchanged_ends_the_command(self):
+        self.switch(b"OFF")
+        self.assertEqual(self.commands(self.READING), ["output_off"])
+        self.assertEqual(self.commands({**self.READING, "error": "unchanged"}), [])
+        self.assertEqual(self.commands(self.READING), [])
+        self.assertEqual(self.last(self.SWITCH + "/state")[0], "ON")
+
+    def test_last_click_wins(self):
+        self.switch(b"OFF")
+        self.switch(b"ON")
+        self.assertEqual(self.commands(self.READING), [])
+
+    def test_output_kept_off_does_not_repeat_the_command(self):
+        self.switch(b"ON")
+        self.assertEqual(self.commands(self.OFF), ["output_on"])
+        blocked = {**self.READING, "output_on": False, "output_v": 0, "off_reason": 0x08}
+        self.assertEqual(self.commands(blocked), [])
+        self.assertEqual(self.last(self.SWITCH + "/state")[0], "ON")
+        self.assertEqual(self.last(self.POWERED + "/state")[0], "OFF")
+        self.assertEqual(self.measures()["off_reason"], "Commande à distance (bornes Remote)")
+        self.assertEqual(self.last(self.SENSOR + "_link/state")[0], "OK")
+        # Sortie encore alimentee alors que l'arret est demande : la commande est aussi terminee.
+        self.switch(b"OFF")
+        self.assertEqual(self.commands({**self.OFF, "output_on": True}), [])
+        self.assertEqual(self.commands(self.READING), [])
+
+    def test_retained_or_unexpected_commands_are_ignored(self):
+        self.switch(b"OFF", retain=True)
+        for payload in (b"off", b" OFF", b"OFF\n", b"", b"0", b"\xff", b"output_off"):
+            self.switch(payload)
+        self.assertEqual(self.commands(self.READING), [])
+
+    def test_commands_of_each_device_are_independent(self):
+        self.switch(b"OFF")
+        self.switch(b"OFF", topic=MpptTests.SWITCH)
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_message(self.mqtt, None, FakeMessage(
+                main.command_topic(main.BATTERIES[KNOWN_ID]), b"OFF"))
+        self.assertEqual(self.commands(self.READING), ["output_off"])
+        self.assertEqual(self.commands(MpptTests.READING, "/mppt"), ["charger_off"])
+        self.assertEqual(self.commands(valid_report(), "/report"), ["discharge_off"])
+        # Terminer l'une ne termine pas les autres.
+        self.assertEqual(self.commands(self.OFF), [])
+        self.assertEqual(self.commands(MpptTests.READING, "/mppt"), ["charger_off"])
+        self.switch(b"ON")
+        self.commands({**MpptTests.READING, "charger_off": True}, "/mppt")
+        self.assertEqual(self.commands(self.OFF), ["output_on"])
+
+    def configs(self):
+        return [(t, json.loads(p)) for t, p, retain in self.mqtt.published
+                if "victron" in t and t.endswith("/config") and retain]
+
+    def test_discovery(self):
+        self.post(self.READING)
+        configs = dict(self.configs())
+        self.assertEqual({t: c["name"] for t, c in configs.items()}, {
+            self.SENSOR + "_input_v/config": "Tension d'entrée",
+            self.SENSOR + "_output_v/config": "Tension de sortie",
+            self.SENSOR + "_off_reason/config": "Cause d'arrêt",
+            self.SENSOR + "_link/config": "Liaison",
+            self.POWERED + "/config": "Sortie alimentée",
+            self.SWITCH + "/config": "Sortie",
+        })
+        self.assertEqual(len({c["unique_id"] for c in configs.values()}), 6)
+        for topic, config in configs.items():
+            with self.subTest(topic=topic):
+                self.assertEqual(config["availability_topic"], main.AVAILABILITY_TOPIC)
+                self.assertEqual((config["device"]["name"], config["device"]["model"]),
+                                 ("BatteryProtect Victron", "Smart BatteryProtect"))
+                self.assertIn(config["state_topic"], [t for t, _, _ in self.mqtt.published])
+                expires = not topic.endswith(("_link/config", "_output/config"))
+                self.assertEqual(config.get("expire_after"),
+                                 main.SENSOR_EXPIRE_AFTER if expires else None)
+        self.assertEqual(configs[self.POWERED + "/config"]["device_class"], "power")
+        self.assertEqual(configs[self.SENSOR + "_link/config"]["entity_category"], "diagnostic")
+        self.assertEqual(configs[self.SWITCH + "/config"]["command_topic"], self.SWITCH + "/set")
+
+    def test_entities_are_created_once_then_at_each_connection(self):
+        self.post({"error": "connect"})
+        self.post(self.READING)
+        self.assertEqual((len(self.configs()), self.mqtt.subscribed), (6, [self.SWITCH + "/set"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            main.on_connect(self.mqtt, None, {}, 0)
+        self.assertEqual(len(self.configs()), 12)
+        self.assertEqual(self.mqtt.subscribed.count(self.SWITCH + "/set"), 2)
 
 
 class HomeAssistantEntityTests(BackendTestCase):

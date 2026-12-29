@@ -1,7 +1,7 @@
 /*
  * Configuration de la passerelle.
  * Les valeurs a personnaliser sont dans config.cpp (serveur, APN) et
- * include/secrets.h (cle API, WiFi, batteries, MPPT).
+ * include/secrets.h (cle API, WiFi, batteries, MPPT, BatteryProtect).
  */
 #pragma once
 #include "types.h"
@@ -22,6 +22,10 @@ extern const char* OTA_PUBLIC_KEY;     // cle publique des paquets .ota ("" = mi
 extern const char* MPPT_PATH;          // rapports du MPPT
 extern const char* MPPT_BLE_ADDRESS;   // MPPT Victron ; "" = pas encore connu (voir secrets.example.h)
 extern const uint32_t MPPT_PIN;        // secrets : code PIN Bluetooth du MPPT
+
+extern const char* PROTECT_PATH;       // rapports du BatteryProtect
+extern const char* PROTECT_BLE_ADDRESS;   // Smart BatteryProtect Victron ; "" = pas encore connu
+extern const uint32_t PROTECT_PIN;     // secrets : code PIN Bluetooth du BatteryProtect
 
 extern const BatteryConfig BATTERIES[];   // secrets : liste des batteries
 extern const size_t        BATTERY_COUNT;
@@ -69,12 +73,15 @@ static const size_t   MAX_RESPONSE_SIZE      = 512;    // taille maximale lue da
 static const bool     STRICT_FRAME_CHECKSUM  = true;
 static const float    MAX_VOLTAGE_V          = 70.0f;   // bornes de validite d'une lecture,
 static const float    MAX_CURRENT_A          = 1000.0f; // identiques a celles de l'add-on
-// ---------------- MPPT Victron (mppt.cpp) ----------------
-static const uint32_t MPPT_SCAN_MS            = 5000;
-static const uint32_t MPPT_CONNECT_TIMEOUT_MS = 8000;
-static const uint32_t MPPT_REPLY_TIMEOUT_MS   = 4000;
-static const uint32_t MPPT_STEP_DELAY_MS      = 300;   // pause entre les ecritures d'ouverture
-static const uint32_t MPPT_AFTER_COMMAND_MS   = 2000;  // reaction du chargeur avant la relecture
+// ---------------- Appareils Victron : MPPT et BatteryProtect (victron_ble.cpp) ----------------
+static const uint32_t VICTRON_SCAN_MS            = 5000;
+static const uint32_t VICTRON_CONNECT_TIMEOUT_MS = 8000;
+static const uint32_t VICTRON_REPLY_TIMEOUT_MS   = 4000;
+static const uint32_t VICTRON_STEP_DELAY_MS      = 300;   // pause entre les ecritures d'ouverture
+static const uint32_t VICTRON_AFTER_COMMAND_MS   = 2000;  // reaction de l'appareil avant la relecture
+// Remise en marche du BatteryProtect : attente de la sortie (reconnexion du mode Li-ion : 30 s).
+static const uint32_t PROTECT_OUTPUT_WAIT_MS     = 35000;
+static const uint32_t PROTECT_OUTPUT_POLL_MS     = 1000;
 
 // ---------------- Modem LTE-M (-DNETWORK_GSM) ----------------
 // AT+CMNB : 1 = LTE-M (Cat-M1), 2 = NB-IoT, 3 = les deux. Le SIM7080G ne fait ni

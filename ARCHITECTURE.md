@@ -85,6 +85,7 @@ sequenceDiagram
 |---|---|---|---|
 | `POST` | `/report` | en-tête `X-API-Key` | Rapport d'une batterie ; réponse `{"commands": [...]}` |
 | `POST` | `/mppt` | en-tête `X-API-Key` | Rapport du MPPT Victron ; réponse `{"commands": [...]}` (§9) |
+| `POST` | `/protect` | en-tête `X-API-Key` | Rapport du Smart BatteryProtect ; réponse `{"commands": [...]}` (§10) |
 | `GET` | `/status` | en-tête `X-API-Key` | Dernier état connu de chaque batterie |
 | `GET` | `/firmware` | en-tête `X-API-Key` | Bloc du paquet de mise à jour demandé (§8) |
 | `GET` | `/health` | aucune | Vivacité (watchdog du Supervisor) |
@@ -120,17 +121,21 @@ flowchart TB
     BLE["ble_battery.cpp<br/>connexion BLE, requête de statut,<br/>validation de trame, commandes"]
     REP["report.cpp<br/>JSON, HTTPS, commande reçue"]
     BUF["buffered_client.h<br/>requête en un seul envoi"]
+    VIC["mppt.cpp, battery_protect.cpp<br/>appareils Victron (§9, §10)"]
+    VBLE["victron_ble.cpp + victron_protocol.h<br/>session Bluetooth Victron"]
     NETH["network.h<br/>interface de liaison"]
     GSM["network_gsm.cpp<br/>PMU AXP2101 + SIM7080G (TinyGSM)<br/>envs lilygo-*"]
     WIFI["network_wifi.cpp<br/>WiFi du banc<br/>envs esp32dev-*"]
     CFG["config.h / config.cpp<br/>réglages, serveur, APN"]
-    SEC["include/secrets.h<br/>clé API, PIN SIM, WiFi,<br/>batteries, MPPT (hors git)"]
+    SEC["include/secrets.h<br/>clé API, PIN SIM, WiFi,<br/>batteries, MPPT,<br/>BatteryProtect (hors git)"]
     CA["root_ca.h<br/>racines TLS"]
     PROTO["../bms_protocol.h<br/>protocole BMS (partagé avec le simulateur)"]
     DBG["debug.h<br/>traces série (debug seulement)"]
 
     MAIN --> BLE
     MAIN --> REP
+    MAIN --> VIC
+    VIC --> VBLE
     OTA["ota.cpp + ota_package.cpp<br/>mise à jour à distance (§8),<br/>essai, retour arrière"]
     MAIN --> NETH
     MAIN --> OTA
@@ -171,7 +176,7 @@ flowchart TD
     N -- ok --> P[POST /report de chaque batterie<br/>une seule connexion TLS]
     P --> K{Commande reçue ?}
     K -- oui --> A[Commande BLE + relecture] --> P
-    K -- non --> M{Mise à jour<br/>demandée ?}
+    K -- non --> VI[MPPT puis BatteryProtect :<br/>lecture, rapport, commande] --> M{Mise à jour<br/>demandée ?}
     M -- non --> S
     M -- oui --> T[Téléchargement §8] -- incomplet --> S
     T -- complet --> X([Redémarrage :<br/>nouvelle version à l'essai])
@@ -324,7 +329,8 @@ Ces valeurs sont réparties entre la passerelle et l'add-on et doivent être mod
 | `MAX_VOLTAGE_V`, `MAX_CURRENT_A`, SOC / SOH ≤ 100 | `LIMITS` (`main.py`) | Identiques |
 | `SERVER_HOST`, `SERVER_PATH` | URL publique de l'add-on via Cloudflare | Cohérentes |
 | `root_ca.h` | autorité du certificat Cloudflare | La racine de la chaîne présentée doit y figurer |
-| `mppt.h` (codes d'erreur), `postMppt()` | `MPPT_ERRORS`, `parse_mppt_report` (`main.py`) | Mêmes codes et mêmes champs (§9) |
+| `victron_ble.h`, `mppt.h` (codes d'erreur), `postMppt()` | `MPPT_ERRORS`, `parse_mppt_report` (`main.py`) | Mêmes codes et mêmes champs (§9) |
+| `victron_ble.h`, `battery_protect.h` (codes d'erreur), `postProtect()` | `PROTECT_ERRORS`, `parse_protect_report` (`main.py`) | Mêmes codes et mêmes champs (§10) |
 | `ota_package.h` (en-tête), `tools/paquet_ota.py` | lecture du paquet (`main.py`) | Même format (§8.1) |
 | `OTA_CHUNK_SIZE` (32 Ko) | `MAX_FIRMWARE_CHUNK` (64 Ko) | Inférieur ou égal |
 | `SECRET_OTA_PUBLIC_KEY` (`include/secrets.h`) | — | Clé publique de la clé privée qui signe les paquets |
@@ -443,7 +449,8 @@ La page règle aussi la journalisation des contrôles réussis du watchdog (dés
 
 ## 9. MPPT Victron SmartSolar
 
-Mesures et arrêt du chargeur en Bluetooth, sans câble. **Pas encore testé sur le vrai MPPT.**
+Mesures et arrêt du chargeur en Bluetooth, sans câble. **Lecture validée sur le vrai MPPT le 29/12/2026 ;
+arrêt et remise en marche du chargeur pas encore essayés.**
 
 - Protocole GATT de VictronConnect, **non officiel** (rétro-ingénierie, sources dans
   `victron_protocol.h`), avec appairage par code PIN (`SECRET_MPPT_PIN`). L'annonce « Instant
@@ -463,13 +470,53 @@ Mesures et arrêt du chargeur en Bluetooth, sans câble. **Pas encore testé sur
   donnent pas.
 - Entités (`homeassistant/{sensor,switch}/victron_mppt*`), créées au premier rapport du MPPT :
   6 mesures, « Liaison » (diagnostic), interrupteur « Chargeur ».
+- Aucune écriture si l'appareil ne donne aucune mesure de chargeur (erreur `model`) : avec des
+  adresses inversées, elle couperait la sortie du BatteryProtect.
 - L'arrêt reste mémorisé dans le MPPT. Pas d'échange avec le serveur tant qu'une version est à
   l'essai (§8.5). Si la passerelle tombe en panne chargeur arrêté, seul VictronConnect, à bord,
   peut le relancer.
 
 ---
 
-## 10. Arborescence
+## 10. Smart BatteryProtect Victron
+
+État et commande de la sortie en Bluetooth (modèle du bord : 100 A). **Pas encore testé sur le
+vrai BatteryProtect.** Le 12 V de la passerelle est pris AVANT le BatteryProtect : couper la
+sortie ne la coupe pas. Ne jamais la déplacer sur la sortie, plus rien ne pourrait la rallumer à distance.
+
+- Même protocole non officiel, même appairage et mêmes règles que le MPPT (§9) : pas de choix
+  automatique de l'appareil, lecture seulement après un rapport de batterie accepté, rien pendant
+  l'essai d'une nouvelle version, code PIN refusé jamais retenté avant un redémarrage complet.
+  `SECRET_PROTECT_ADDRESS` et `SECRET_PROTECT_PIN` dans `include/secrets.h`.
+- Instance 0 (3 pour le MPPT). Registres :
+
+| Registre | Type | Contenu |
+|---|---|---|
+| `0x0100` | 4 octets | octets 1 et 2 : produit, petit-boutiste. Acceptés : `0xA3B1` (12/24 V 100 A), `0xA3B3` (48 V 100 A) ; sinon erreur `model` et aucune écriture |
+| `0x0200` | u8 | mode demandé : **3 = marche**, 4 = arrêt (la valeur 1 du MPPT n'est jamais écrite) |
+| `0xEDA8` | u8 | sortie réelle : 0 = coupée, autre = alimentée |
+| `0xED8D` | s16, 0,01 V | tension d'entrée (facultatif, à valider) |
+| `0xEDA9` | u16, 0,01 V | tension de sortie (facultatif, à valider) |
+| `0x0207` | u32, bits | cause d'arrêt (facultatif, à valider) |
+
+- `POST /protect`, après le MPPT : `{"switch_on": true, "output_on": true, "input_v": 13.40,
+  "output_v": 13.38, "off_reason": 0}` (facultatif absent : `null`), ou `{"error": "not_found",
+  "seen": "..."}`, ou les deux après une commande sans effet. `switch_on` = mode demandé,
+  `output_on` = sortie réelle ; les deux sont toujours présents ensemble.
+  Codes : les mêmes que le MPPT.
+- Réponse : `output_off` / `output_on`. La commande est terminée quand `switch_on` relu correspond
+  (ou `unchanged`). Une protection ou l'interrupteur filaire Remote peut garder la sortie coupée
+  malgré `switch_on` : ce n'est pas une erreur, `output_on` le montre. Après une remise en
+  marche, la passerelle relit la sortie jusqu'à 35 s (délai de reconnexion du mode Li-ion : 30 s).
+- Entités (`homeassistant/{sensor,binary_sensor,switch}/victron_protect*`), créées au premier rapport :
+  interrupteur « Sortie », « Sortie alimentée », tensions d'entrée et de sortie, « Cause d'arrêt »,
+  « Liaison ». Seules les valeurs exactes `ON` / `OFF`, non retenues, déclenchent une commande.
+- Jamais de coupure automatique : seulement à la demande de l'utilisateur. Une commande attend le
+  prochain rapport (jusqu'à 1 h). Seuils et mode de protection ne sont jamais modifiés.
+
+---
+
+## 11. Arborescence
 
 ```
 HA-Batterie-backend-addons/
