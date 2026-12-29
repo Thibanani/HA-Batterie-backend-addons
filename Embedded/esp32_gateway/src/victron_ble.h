@@ -27,8 +27,7 @@ enum class VictronCmd : uint8_t { None, Off, On };
 // Partie commune des resultats.
 struct VictronResult {
   // "" si la lecture a reussi ; sinon un code connu de l'add-on (MPPT_ERRORS de main.py) :
-  // not_configured, not_found, connect, pin, pairing, service, no_answer, unchanged, model
-  // (et model pour le BatteryProtect).
+  // not_configured, not_found, connect, pin, pairing, service, no_answer, unchanged, model.
   const char* error;
   char        seen[128];           // appareils Victron entendus, si l'adresse n'a pas ete trouvee
   VictronResult() : error("") { seen[0] = '\0'; }
