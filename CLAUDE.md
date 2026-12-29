@@ -64,7 +64,7 @@ pio run -e lilygo-release                # firmware sans traces série
 pio run -e lilygo-debug -t upload && pio device monitor
 ```
 Secrets : copier `include/secrets.example.h` en `include/secrets.h` (ignoré par git) et le remplir
-(clé API, batteries, MPPT, code PIN de la SIM s'il est actif, WiFi du banc). Sans ce fichier, la compilation
+(clé API, batteries, MPPT, BatteryProtect, code PIN de la SIM s'il est actif, WiFi du banc). Sans ce fichier, la compilation
 utilise les valeurs factices et l'affiche en avertissement.
 Mise au point du modem : décommenter `-DGSM_DUMP_AT_COMMANDS` dans `platformio.ini` (build debug)
 pour voir tout le dialogue AT.
@@ -82,7 +82,8 @@ python tools/paquet_ota.py signer .pio/build/lilygo-release/firmware.bin
 python3 tests/test_ota_package.py -v  # tests sur PC (Linux : g++, libmbedtls-dev, cryptography)
 ```
 
-Test sur PC du décodage MPPT : commande en tête de `tests/mppt_check.cpp`.
+Tests sur PC du décodage Victron : commande en tête de `tests/mppt_check.cpp` et de
+`tests/protect_check.cpp`.
 
 ### Simulateur et mock
 Encore des sketches Arduino IDE (`.ino`) ; ils incluent `"../bms_protocol.h"`.

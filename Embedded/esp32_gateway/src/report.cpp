@@ -199,17 +199,39 @@ bool postReport(const BatteryConfig &cfg, const BatteryReading &r, Cmd &cmdOut,
   return true;
 }
 
-// ---------------- MPPT ----------------
+// ---------------- Appareils Victron ----------------
+// Envoie le rapport et lit la commande : offAction (arret) ou onAction (marche).
+static bool postVictron(const char* path, const JsonDocument &doc, const char* offAction,
+                        const char* onAction, VictronCmd &cmdOut) {
+  cmdOut = VictronCmd::None;
+  String payload, body;
+  serializeJson(doc, payload);
+  if (!postJson(path, payload, body)) return false;
+
+  StaticJsonDocument<256> answer;
+  if (deserializeJson(answer, body)) return true;
+  for (JsonVariant v : answer["commands"].as<JsonArray>()) {
+    const char* action = v.as<const char*>();
+    if (action == nullptr) continue;
+    if (strcmp(action, offAction) == 0)     cmdOut = VictronCmd::Off;
+    else if (strcmp(action, onAction) == 0) cmdOut = VictronCmd::On;
+  }
+  return true;
+}
+
+static void setError(JsonDocument &doc, const VictronResult &r) {
+  if (r.error[0]) doc["error"] = r.error;
+  if (r.seen[0])  doc["seen"]  = (const char*)r.seen;
+}
+
 static void setNumber(JsonDocument &doc, const char* key, bool known, float value) {
   if (known) doc[key] = serialized(String(value, 2));
   else       doc[key] = nullptr;
 }
 
-bool postMppt(const MpptResult &r, ChargerCmd &cmdOut) {
-  cmdOut = ChargerCmd::None;
+bool postMppt(const MpptResult &r, VictronCmd &cmdOut) {
   StaticJsonDocument<512> doc;
-  if (r.error[0]) doc["error"] = r.error;
-  if (r.seen[0])  doc["seen"]  = (const char*)r.seen;
+  setError(doc, r);
   const MpptReading &m = r.reading;
   if (m.hasMode) {
     doc["charger_off"] = m.isOff();
@@ -220,19 +242,22 @@ bool postMppt(const MpptResult &r, ChargerCmd &cmdOut) {
     setNumber(doc, "battery_v", m.hasBattV, m.battV);
     setNumber(doc, "battery_a", m.hasBattA, m.battA);
   }
-  String payload, body;
-  serializeJson(doc, payload);
-  if (!postJson(MPPT_PATH, payload, body)) return false;
+  return postVictron(MPPT_PATH, doc, "charger_off", "charger_on", cmdOut);
+}
 
-  StaticJsonDocument<256> answer;
-  if (deserializeJson(answer, body)) return true;
-  for (JsonVariant v : answer["commands"].as<JsonArray>()) {
-    const char* action = v.as<const char*>();
-    if (action == nullptr) continue;
-    if (strcmp(action, "charger_off") == 0)     cmdOut = ChargerCmd::Off;
-    else if (strcmp(action, "charger_on") == 0) cmdOut = ChargerCmd::On;
+bool postProtect(const ProtectResult &r, VictronCmd &cmdOut) {
+  StaticJsonDocument<512> doc;
+  setError(doc, r);
+  const ProtectReading &p = r.reading;
+  if (p.valid()) {
+    doc["switch_on"] = p.switchOn;
+    doc["output_on"] = p.outputOn;
+    setNumber(doc, "input_v", p.hasInputV, p.inputV);
+    setNumber(doc, "output_v", p.hasOutputV, p.outputV);
+    if (p.hasOffReason) doc["off_reason"] = p.offReason;
+    else                doc["off_reason"] = nullptr;
   }
-  return true;
+  return postVictron(PROTECT_PATH, doc, "output_off", "output_on", cmdOut);
 }
 
 // ---------------- Mise a jour a distance ----------------

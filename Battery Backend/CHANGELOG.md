@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.0
+
+- Smart BatteryProtect Victron, lu en Bluetooth par la passerelle (firmware 1.2.0 ou plus requis) : nouvel
+  appareil « BatteryProtect Victron » avec tensions d'entrée et de sortie, cause d'arrêt et « Liaison »
+  (dit pourquoi il n'est pas lu, et liste les appareils Victron à portée).
+- Interrupteur « Sortie » : coupe ou rétablit la sortie du BatteryProtect. La commande est appliquée au
+  prochain rapport de la passerelle, donc jusqu'à 1 h plus tard. Rien n'est jamais coupé automatiquement.
+- « Sortie alimentée » montre l'état réel de la sortie. L'interrupteur filaire Remote ou une protection
+  (batterie faible par exemple) peut la garder coupée alors que « Sortie » est sur marche : voir « Cause d'arrêt ».
+- Nouveau `POST /protect` (en-tête `X-API-Key`). L'appareil n'apparaît qu'après le premier rapport du
+  BatteryProtect.
+
 ## 1.5.0
 
 - MPPT Victron SmartSolar, lu en Bluetooth par la passerelle (firmware 1.1.0 ou plus) : nouvel appareil
