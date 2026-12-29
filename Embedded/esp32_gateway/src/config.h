@@ -1,6 +1,7 @@
 /*
  * Configuration de la passerelle.
- * Les valeurs a personnaliser (reseau, serveur, batteries) sont dans config.cpp.
+ * Les valeurs a personnaliser sont dans config.cpp (serveur, APN) et
+ * include/secrets.h (cle API, WiFi, batteries, MPPT).
  */
 #pragma once
 #include "types.h"
@@ -19,10 +20,10 @@ extern const char* API_KEY;            // identique a l'option "api_key" de l'ad
 extern const char* OTA_PUBLIC_KEY;     // cle publique des paquets .ota ("" = mise a jour a distance desactivee)
 
 extern const char* MPPT_PATH;          // rapports du MPPT
-extern const char* MPPT_BLE_ADDRESS;   // MPPT Victron ; "" = pas encore connu (voir config.cpp)
+extern const char* MPPT_BLE_ADDRESS;   // MPPT Victron ; "" = pas encore connu (voir secrets.example.h)
 extern const uint32_t MPPT_PIN;        // secrets : code PIN Bluetooth du MPPT
 
-extern const BatteryConfig BATTERIES[];
+extern const BatteryConfig BATTERIES[];   // secrets : liste des batteries
 extern const size_t        BATTERY_COUNT;
 static const size_t        MAX_BATTERIES = 4;   // au-dela, les batteries suivantes sont ignorees
 

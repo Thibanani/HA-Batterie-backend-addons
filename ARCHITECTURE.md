@@ -123,8 +123,8 @@ flowchart TB
     NETH["network.h<br/>interface de liaison"]
     GSM["network_gsm.cpp<br/>PMU AXP2101 + SIM7080G (TinyGSM)<br/>envs lilygo-*"]
     WIFI["network_wifi.cpp<br/>WiFi du banc<br/>envs esp32dev-*"]
-    CFG["config.h / config.cpp<br/>réglages, serveur, APN, batteries"]
-    SEC["include/secrets.h<br/>clé API, PIN SIM, WiFi (hors git)"]
+    CFG["config.h / config.cpp<br/>réglages, serveur, APN"]
+    SEC["include/secrets.h<br/>clé API, PIN SIM, WiFi,<br/>batteries, MPPT (hors git)"]
     CA["root_ca.h<br/>racines TLS"]
     PROTO["../bms_protocol.h<br/>protocole BMS (partagé avec le simulateur)"]
     DBG["debug.h<br/>traces série (debug seulement)"]
@@ -317,7 +317,7 @@ Ces valeurs sont réparties entre la passerelle et l'add-on et doivent être mod
 
 | Réglage passerelle (`config.h` / `config.cpp`) | Réglage add-on | Règle |
 |---|---|---|
-| `reportId` de chaque entrée de `BATTERIES[]` | `id` de l'option `batteries` | Identiques, sinon rapport refusé (404) |
+| identifiant de chaque entrée de `SECRET_BATTERIES` (`include/secrets.h`) | `id` de l'option `batteries` | Identiques, sinon rapport refusé (404) |
 | `SECRET_API_KEY` (`include/secrets.h`) | option `api_key` | Identiques, longue et aléatoire |
 | max(`REPORT_HEARTBEAT_S`, `CYCLE_INTERVAL_MS`) = 1 h | `GATEWAY_MAX_REPORT_GAP_S` (`main.py`) | Identiques |
 | idem | option `sensor_expire_after` (10800 s) | Nettement supérieure, sinon capteurs « indisponible » entre deux rapports |
@@ -448,7 +448,7 @@ Mesures et arrêt du chargeur en Bluetooth, sans câble. **Pas encore testé sur
 - Protocole GATT de VictronConnect, **non officiel** (rétro-ingénierie, sources dans
   `victron_protocol.h`), avec appairage par code PIN (`SECRET_MPPT_PIN`). L'annonce « Instant
   Readout » ne suffit pas : lecture seule, et sans tension des panneaux.
-- `MPPT_BLE_ADDRESS` (`config.cpp`) vide ou introuvable : aucune connexion, mais le nom et
+- `SECRET_MPPT_ADDRESS` (`include/secrets.h`) vide ou introuvable : aucune connexion, mais le nom et
   l'adresse des appareils Victron entendus remontent dans Home Assistant. Jamais de choix
   automatique : au port, ce pourrait être le MPPT d'un voisin.
 - Le MPPT est lu seulement quand un rapport de batterie vient d'être accepté ; il ne déclenche jamais d'envoi et

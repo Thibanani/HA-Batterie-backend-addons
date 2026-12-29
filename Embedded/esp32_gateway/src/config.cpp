@@ -2,7 +2,7 @@
 #include "config.h"
 #include "root_ca.h"
 
-// Secrets (WiFi, cle API) : include/secrets.h, ignore par git.
+// Secrets et materiel du bord (cle API, WiFi, batteries, MPPT) : include/secrets.h, ignore par git.
 #if __has_include("secrets.h")
   #include "secrets.h"
 #else
@@ -18,6 +18,13 @@
 
 #ifndef SECRET_MPPT_PIN              // secrets.h anterieur au MPPT
   #define SECRET_MPPT_PIN 0
+#endif
+#ifndef SECRET_MPPT_ADDRESS
+  #define SECRET_MPPT_ADDRESS ""
+#endif
+// Pas de valeur par defaut : un firmware sans les vraies batteries n'enverrait plus rien.
+#ifndef SECRET_BATTERIES
+  #error "Ajouter SECRET_BATTERIES dans include/secrets.h (modele : include/secrets.example.h)"
 #endif
 
 // ---------------- A CONFIGURER ----------------
@@ -35,13 +42,8 @@ const char* SERVER_ROOT_CA = ROOT_CA_BUNDLE;
 const char* API_KEY       = SECRET_API_KEY;
 const char* OTA_PUBLIC_KEY = SECRET_OTA_PUBLIC_KEY;
 
-// Adresse Bluetooth du MPPT Victron. Vide : la passerelle ne se connecte a rien, mais
-// envoie a Home Assistant le nom et l'adresse des appareils Victron qu'elle entend.
-const char* MPPT_BLE_ADDRESS = "";
+const char* MPPT_BLE_ADDRESS = SECRET_MPPT_ADDRESS;
 const uint32_t MPPT_PIN      = SECRET_MPPT_PIN;
 
-const BatteryConfig BATTERIES[] = {
-  { "AA:BB:CC:DD:EE:01", BLE_ADDR_PUBLIC, "AA:BB:CC:DD:EE:FF" },   // -> "Batterie 1" (remplace par l'adresse du simulateur)
-  // { "AA:BB:CC:DD:EE:02", BLE_ADDR_PUBLIC, "11:22:33:44:55:66" }, // -> "Batterie 2"
-};
+const BatteryConfig BATTERIES[] = { SECRET_BATTERIES };
 const size_t BATTERY_COUNT = sizeof(BATTERIES) / sizeof(BATTERIES[0]);
