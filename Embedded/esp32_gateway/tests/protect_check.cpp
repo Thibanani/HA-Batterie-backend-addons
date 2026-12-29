@@ -82,5 +82,21 @@ int main() {
   }
   const uint8_t twice[] = { 8, 0, 0x19, 0x02, 0x00, 0x41, 3, 8, 0, 0x19, 0x02, 0x00, 0x41, 1 };
   assert(!decode(twice, sizeof(twice)).hasMode);
+  // Liste des instances (tableau de longueur connue ou indefinie) avant une valeur : passee.
+  const uint8_t lists[][13] = {
+    { 2, 0x9F, 0, 1, 3, 1, 0xFF, 8, 0, 0x19, 0xED, 0xA8, 0x40 }, { 2, 0x84, 0, 1, 3, 1, 8, 0, 0x19, 0xED, 0xA8, 0x41, 1 } };
+  for (int i = 0; i < 2; i++) {
+    VicReader lr = { lists[i], sizeof(lists[i]), 0 };
+    VicMessage lm;
+    assert(vicNext(lr, lm) && lm.op == VIC_OP_VALUE && lm.reg == 0xEDA8 && !vicNext(lr, lm));
+  }
+  for (size_t n = 0; n < 7; n++) {   // liste coupee : rien, sans lecture hors limites
+    uint8_t* cut = new uint8_t[n ? n : 1];
+    memcpy(cut, lists[0], n);
+    VicReader lr = { cut, n, 0 };
+    VicMessage lm;
+    assert(!vicNext(lr, lm));
+    delete[] cut;
+  }
   puts("OK");
 }

@@ -514,6 +514,16 @@ class ProtectTests(BackendTestCase):
         self.assertEqual(self.last(self.POWERED + "/state"), ("ON", False))
         self.assertEqual(self.last(self.SENSOR + "_link/state"), ("OK", True))
 
+    def test_detail_is_logged_only(self):
+        for path, topic in (("/protect", self.SENSOR), ("/mppt", "homeassistant/sensor/victron_mppt")):
+            with self.subTest(path=path):
+                self.assertEqual(self.commands({"error": "no_answer", "detail": "S21 I22:000100"}, path), [])
+                self.assertIn("[S21 I22:000100]", self.out.getvalue())
+                self.assertNotIn("S21", self.last(topic + "_link/state")[0])
+                for bad in (1, "x" * 251, "a\nb", None):
+                    self.assertEqual(self.commands({"error": "no_answer", "detail": bad}, path), [])
+                    self.assertNotIn(" [", self.out.getvalue().split("demandes")[1].split("\n")[0])
+
     def test_optional_values_may_be_missing(self):
         self.assertEqual(self.commands({"switch_on": False, "output_on": False, "input_v": None}), [])
         self.assertEqual(self.measures(), {"input_v": None, "output_v": None, "off_reason": None})

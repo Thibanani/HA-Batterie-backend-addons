@@ -480,8 +480,8 @@ arrêt et remise en marche du chargeur pas encore essayés.**
 
 ## 10. Smart BatteryProtect Victron
 
-État et commande de la sortie en Bluetooth (modèle du bord : 100 A). **Pas encore testé sur le
-vrai BatteryProtect.** Le 12 V de la passerelle est pris AVANT le BatteryProtect : couper la
+État et commande de la sortie en Bluetooth (modèle du bord : 100 A). **Sur le vrai appareil : connexion et
+PIN acceptés, lecture pas encore réussie (29/12/2026).** Le 12 V de la passerelle est pris AVANT le BatteryProtect : couper la
 sortie ne la coupe pas. Ne jamais la déplacer sur la sortie, plus rien ne pourrait la rallumer à distance.
 
 - Même protocole non officiel, même appairage et mêmes règles que le MPPT (§9) : pas de choix
@@ -499,6 +499,11 @@ sortie ne la coupe pas. Ne jamais la déplacer sur la sortie, plus rien ne pourr
 | `0xEDA9` | u16, 0,01 V | tension de sortie (facultatif, à valider) |
 | `0x0207` | u32, bits | cause d'arrêt (facultatif, à valider) |
 
+- Ouverture propre à cet appareil, dans l'ordre du projet victron-lorable-remote : caractéristique
+  de contrôle lue avant les abonnements, un registre par demande. Avec l'ouverture du MPPT, la
+  1.2.0 restait sans réponse sur le vrai appareil (29/12/2026).
+- Champ facultatif `detail` des rapports d'échec (`/mppt` et `/protect`, 199 caractères au plus) :
+  étapes et début des paquets reçus (`victron_ble.h`), écrits dans le journal de l'add-on seulement.
 - `POST /protect`, après le MPPT : `{"switch_on": true, "output_on": true, "input_v": 13.40,
   "output_v": 13.38, "off_reason": 0}` (facultatif absent : `null`), ou `{"error": "not_found",
   "seen": "..."}`, ou les deux après une commande sans effet. `switch_on` = mode demandé,
