@@ -162,7 +162,7 @@ HA-Batterie-backend-addons/
   après `FRAME_QUIET_MS` (150 ms) de silence et ≥ 104 octets.
 - Validation : checksum bloquant (`STRICT_FRAME_CHECKSUM`), valeurs hors bornes rejetées
   (mêmes bornes que l'add-on).
-- `BATTERIES[]` : `{adresse BLE, type d'adresse, reportId}` ; `reportId` = `id` d'une batterie
+- `BATTERIES[]`, rempli par `SECRET_BATTERIES` (`include/secrets.h`) : `{adresse BLE, type d'adresse, reportId}` ; `reportId` = `id` d'une batterie
   de l'option `batteries` de l'add-on.
 
 ### 3.4 Mise à jour à distance
@@ -177,7 +177,7 @@ HA-Batterie-backend-addons/
 ### 3.5 Simulateur (`Embedded/esp32_battery_simulator`)
 - Second ESP32 en périphérique BLE "LT-SIM01", même GATT, trame découpée en notifications de 20 o.
 - Console série 115200 : `soc <n>`, `discharge on|off`, `status`, `help`.
-- Affiche son adresse BLE au démarrage (à recopier dans `BATTERIES[]` de la passerelle).
+- Affiche son adresse BLE au démarrage (à recopier dans `SECRET_BATTERIES` de la passerelle).
 
 ---
 

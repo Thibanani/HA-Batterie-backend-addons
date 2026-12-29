@@ -28,3 +28,15 @@
 // MPPT Victron : code PIN Bluetooth demande par VictronConnect. Ecrire le nombre SANS
 // zero au debut : 012345 s'ecrit 12345, et 000000 s'ecrit 0.
 #define SECRET_MPPT_PIN 0
+
+// Adresse Bluetooth du MPPT. Vide : la passerelle ne se connecte a aucun MPPT, mais envoie
+// a Home Assistant le nom et l'adresse des appareils Victron qu'elle entend.
+#define SECRET_MPPT_ADDRESS ""
+
+// Batteries : { adresse Bluetooth en MAJUSCULES, type d'adresse, identifiant }.
+// L'identifiant est l'"id" de la batterie dans l'option "batteries" de l'add-on.
+// Une ligne par batterie, 4 au plus. Chaque ligne sauf la derniere finit par ", \" sans
+// rien apres le "\", et sans commentaire dans la liste.
+#define SECRET_BATTERIES \
+  { "AA:BB:CC:DD:EE:01", BLE_ADDR_PUBLIC, "AA:BB:CC:DD:EE:FF" }, \
+  { "AA:BB:CC:DD:EE:02", BLE_ADDR_PUBLIC, "11:22:33:44:55:66" }

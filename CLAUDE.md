@@ -64,7 +64,7 @@ pio run -e lilygo-release                # firmware sans traces série
 pio run -e lilygo-debug -t upload && pio device monitor
 ```
 Secrets : copier `include/secrets.example.h` en `include/secrets.h` (ignoré par git) et le remplir
-(clé API, code PIN de la SIM s'il est actif, WiFi du banc). Sans ce fichier, la compilation
+(clé API, batteries, MPPT, code PIN de la SIM s'il est actif, WiFi du banc). Sans ce fichier, la compilation
 utilise les valeurs factices et l'affiche en avertissement.
 Mise au point du modem : décommenter `-DGSM_DUMP_AT_COMMANDS` dans `platformio.ini` (build debug)
 pour voir tout le dialogue AT.

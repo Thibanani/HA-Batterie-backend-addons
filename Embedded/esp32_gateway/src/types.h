@@ -4,7 +4,7 @@
 #pragma once
 #include <Arduino.h>
 
-// Une batterie suivie par la passerelle (voir config.cpp).
+// Une batterie suivie par la passerelle (voir include/secrets.example.h).
 struct BatteryConfig {
   const char* bleAddress;   // adresse BLE de la batterie / du simulateur (MAJUSCULES)
   uint8_t     bleAddrType;  // BLE_ADDR_PUBLIC (par defaut) ou BLE_ADDR_RANDOM si la connexion echoue
